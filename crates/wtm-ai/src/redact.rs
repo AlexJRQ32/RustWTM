@@ -82,6 +82,11 @@ fn escapes(c: char) -> bool {
     matches!(c, '\\' | '`' | '^')
 }
 
+/// Quotes and what escapes them, around a word (`\"--name\"`, `^"v^"`).
+fn wraps(c: char) -> bool {
+    is_quote(c) || escapes(c)
+}
+
 /// Whether an argument ends before `next`.
 fn argument_ends(next: Option<char>) -> bool {
     next.is_none_or(char::is_whitespace)
@@ -252,7 +257,7 @@ impl Redactor {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        self.hide_user(&hide_secrets(text))
+        self.hide_user(&hide_known_tokens(&hide_secrets(text)))
     }
 
     fn hide_user(&self, text: &str) -> String {
@@ -288,7 +293,7 @@ fn hide_secrets(text: &str) -> String {
             break;
         }
 
-        let bare = word.trim_matches(is_quote);
+        let bare = word.trim_matches(wraps);
         let known = looks_like_token(bare);
         if let Some(place) = named.take()
             && !word.starts_with('-')
@@ -314,7 +319,10 @@ fn hide_secrets(text: &str) -> String {
         if let Some((user, host)) = url_credentials(word)
             && secret.is_none_or(|(value, _)| user < value)
         {
-            out.push_str(&word[..user]);
+            // A known token before the address goes too.
+            if !known {
+                out.push_str(&word[..user]);
+            }
             out.push_str(MASK);
             quotes.read(text, at, at + host);
             at += host;
@@ -357,7 +365,7 @@ fn hide_secrets(text: &str) -> String {
             quotes.read(text, at, at + word.len());
             if is_secret_flag(word) || is_scheme(bare) {
                 // `"--password my secret"` as one argument.
-                let quoted = word.trim_start_matches('\\').starts_with(is_quote)
+                let quoted = word.trim_start_matches(escapes).starts_with(is_quote)
                     && !word.ends_with(is_quote);
                 named = Some(if quoted {
                     Place::QuotedArgument
@@ -378,7 +386,7 @@ fn hide_secrets(text: &str) -> String {
 
 /// A flag naming a secret, its value in the next word (`--password`).
 fn is_secret_flag(word: &str) -> bool {
-    let word = word.trim_matches(['"', '\'', '\\']);
+    let word = word.trim_matches(wraps);
     let name = word.trim_start_matches(['-', '/']);
     word.len() != name.len() && !name.contains(['=', ':']) && is_secret_name(name)
 }
@@ -428,7 +436,7 @@ fn assigned(word: &str, at: usize) -> Option<(usize, Place)> {
     let before = &word[..at - name.len()];
     let lead = before.trim_end_matches('/');
     let flag = name.starts_with('-') || lead.len() < before.len();
-    let alone = lead.trim_matches(['"', '\'', '\\']).is_empty();
+    let alone = lead.trim_matches(wraps).is_empty();
     let place = match flag_place(lead) {
         Place::Argument if !(flag && alone) => {
             if word.starts_with('"') {
@@ -446,12 +454,41 @@ fn assigned(word: &str, at: usize) -> Option<(usize, Place)> {
 
 /// `/password:hunter2`, `--password:hunter2`, `-pwd:s3cret`, also in quotes.
 fn colon_flag(word: &str) -> Option<(usize, Place)> {
-    let lead = word.len() - word.trim_start_matches(['"', '\'', '\\']).len();
+    let lead = word.len() - word.trim_start_matches(wraps).len();
     let lead = word[..lead].rfind(is_quote).map_or(0, |last| last + 1);
     let (name, value) = word[lead..].split_once(':')?;
     let flag = name.trim_start_matches(['/', '-']);
     (flag.len() < name.len() && !value.is_empty() && is_secret_name(flag))
         .then(|| (word.len() - value.len(), flag_place(&word[..lead])))
+}
+
+/// Well-known tokens inside a word (`--pat=ghp_…`, `https://host/ghp_…`).
+fn hide_known_tokens(text: &str) -> String {
+    let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut before = None;
+    for (at, c) in text.char_indices() {
+        let starts = !before.is_some_and(|b: char| b.is_ascii_alphanumeric());
+        before = Some(c);
+        if at < copied || !starts {
+            continue;
+        }
+        let rest = &text[at..];
+        let Some(prefix) = TOKEN_PREFIXES.iter().find(|p| rest.starts_with(**p)) else {
+            continue;
+        };
+        let secret = &rest[prefix.len()..];
+        let len = secret.find(|c| !token_char(c)).unwrap_or(secret.len());
+        // `npm_config_registry` is a name, not a token.
+        if len >= 12 && secret[..len].bytes().any(|b| b.is_ascii_digit()) {
+            out.push_str(&text[copied..at]);
+            out.push_str(MASK);
+            copied = at + prefix.len() + len;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// A well-known key or token, a JWT, or a long opaque string.
@@ -980,6 +1017,8 @@ mod tests {
                         command.replace('A', &argument) + tail,
                         command.replace('A', &inner),
                         command.replace('A', &inner.replace('"', "\\\"")),
+                        command.replace('A', &inner.replace('"', "^\"")),
+                        command.replace('A', &inner.replace('"', "`\"")),
                     ] {
                         let masked = r(&text);
                         assert!(
@@ -989,6 +1028,37 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hides_a_known_token_next_to_other_secrets() {
+        let key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        for text in [
+            format!("t {key},https://user:pass@host/x -v"),
+            format!("t {key}&token=abc -v"),
+            format!("t https://user:pass@host/{key} -v"),
+            format!("t token=abc&x={key} -v"),
+            format!("t ^\"{key}^\" -v"),
+            format!("t --pat={key} -v"),
+            format!("t --header=X:{key};b"),
+        ] {
+            let masked = r(&text);
+            assert!(
+                !masked.contains("ghp_") && !masked.contains("pass") && !masked.contains("abc"),
+                "{text} => {masked}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_names_that_only_start_like_a_token() {
+        for text in [
+            "t --npm_config_registry=https://h.example/ -v",
+            r"C:\tools\sk-toolkit-helper\t.exe",
+            r"C:\disk-1234567890123\t.exe",
+        ] {
+            assert_eq!(r(text), text);
         }
     }
 
