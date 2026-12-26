@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.46.6] - 2026-12-27
+
+[Release scope and validation](docs/0.46.6-review.md)
+
+### Fixed
+
+- **Secrets in complicated quotes stay hidden** in what the assistant's
+  provider gets and in support bundles. When it is not clear where the quotes
+  around a password end, the rest of the line is hidden too.
+- A password that contains `;`, `,` or `&` is hidden as a whole, and so is the
+  word after `Bearer` or `Basic`.
+- Well-known keys (`ghp_…`, `sk-…`) are hidden inside a word too, as in
+  `--pat=ghp_…`.
+
 ## [0.46.5] - 2026-12-26
 
 [Release scope and validation](docs/0.46.5-review.md)
