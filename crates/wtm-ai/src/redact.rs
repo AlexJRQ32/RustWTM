@@ -63,86 +63,177 @@ fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
-/// Where an unquoted value after `=` ends inside one token.
-fn value_end(c: char) -> bool {
-    matches!(c, '&' | ';' | ',')
-}
-
-/// How many backslashes stand before byte `at`.
-fn backslashes(text: &str, at: usize) -> usize {
-    text[..at].bytes().rev().take_while(|b| *b == b'\\').count()
-}
-
-/// Whether the quote `q` at byte `at` is escaped (`\"`), as Windows programs
-/// read their arguments.
-fn escaped(text: &str, at: usize, q: char) -> bool {
-    q == '"' && backslashes(text, at) % 2 == 1
-}
-
-/// A quote around a value, with the backslashes before it: `\"` when the
-/// whole command stands in quotes of its own.
-#[derive(Clone, Copy)]
-struct Quote {
-    mark: char,
-    depth: usize,
-}
-
-impl Quote {
-    /// The quote `text` starts with, and its length.
-    fn opening(text: &str) -> Option<(Self, usize)> {
-        let depth = text.bytes().take_while(|b| *b == b'\\').count();
-        let mark = text[depth..].chars().next()?;
-        (mark == '"' || (mark == '\'' && depth == 0)).then_some((Self { mark, depth }, depth + 1))
-    }
-
-    /// Where `text` closes it: the end of the value and the end of the quote.
-    fn closing(self, text: &str) -> Option<(usize, usize)> {
-        text.match_indices(self.mark).find_map(|(at, _)| {
-            if self.depth == 0 {
-                return (!escaped(text, at, self.mark)).then_some((at, at + 1));
-            }
-            // The same quote again, or the one around the command.
-            let depth = backslashes(text, at);
-            (depth <= self.depth).then_some((at - depth, at + 1))
-        })
-    }
-}
-
-/// The quote a secret value starts with, and its length. A last quote that
-/// closes the one `around` it is not one (`"--token="`).
-fn value_quote(value: &str, around: Option<char>) -> Option<(Quote, usize)> {
-    Quote::opening(value)
-        .filter(|(q, len)| *len < value.len() || q.depth > 0 || around != Some(q.mark))
-}
-
-/// A quote without backslashes.
-fn plain(mark: char) -> Quote {
-    Quote { mark, depth: 0 }
-}
-
-/// The quote a flag stands in (`"--name=v"`), from the text before the flag.
-/// None when that text closes it again (`""--name=v`).
-fn lead_quote(lead: &str) -> Option<Quote> {
-    let mark = lead.chars().next_back()?;
-    let run = lead.len() - lead.trim_end_matches(mark).len();
-    // `\"--name=v\"` inside a quoted command ends at the same quote.
-    let depth = backslashes(lead, lead.len() - run);
-    (run % 2 == 1 && (mark == '"' || (mark == '\'' && depth == 0))).then_some(Quote { mark, depth })
-}
-
-/// The quote open after `text`, when `open` was open before it. An apostrophe
-/// opens one only where a value starts, not inside a word (`O'Brien`).
-fn quote_after(open: Option<char>, text: &str) -> Option<char> {
-    let mut before = None;
-    text.char_indices().fold(open, |open, (at, c)| {
-        let starts = c == '"' || matches!(before, None | Some('=' | ':' | ';' | ','));
-        before = Some(c);
-        match open {
-            None if matches!(c, '"' | '\'') && starts && !escaped(text, at, c) => Some(c),
-            Some(q) if q == c && !escaped(text, at, c) => None,
-            _ => open,
-        }
+/// Whether another `name=value` part follows (`;Database=d`, `&state=2`). A
+/// separator before anything else may belong to the value (`pass;word`).
+fn part_follows(text: &str) -> bool {
+    text.strip_prefix(['&', ';', ',']).is_some_and(|rest| {
+        let name = rest.trim_start_matches(name_char);
+        name.len() < rest.len() && name.starts_with('=')
     })
+}
+
+/// A quote character of a command line, a shell or a connection string.
+fn is_quote(c: char) -> bool {
+    matches!(c, '"' | '\'')
+}
+
+/// Characters that take a quote's meaning away for one of the shells.
+fn escapes(c: char) -> bool {
+    matches!(c, '\\' | '`' | '^')
+}
+
+/// Whether an argument ends before `next`.
+fn argument_ends(next: Option<char>) -> bool {
+    next.is_none_or(char::is_whitespace)
+}
+
+fn char_before(text: &str, at: usize) -> Option<char> {
+    text[..at].chars().next_back()
+}
+
+/// The quotes of the current line, read up to some place in it. Windows
+/// programs, cmd, PowerShell and connection strings read quotes differently;
+/// `unclear` says that they may disagree about this place.
+#[derive(Debug, Clone, Copy, Default)]
+struct Quotes {
+    open: Option<char>,
+    unclear: bool,
+    /// `unclear` as it was before the open apostrophe.
+    before: bool,
+}
+
+impl Quotes {
+    /// Reads on over `text[from..to]`.
+    fn read(&mut self, text: &str, from: usize, to: usize) {
+        for (i, c) in text[from..to].char_indices() {
+            let at = from + i;
+            if matches!(c, '\r' | '\n') {
+                *self = Self::default();
+            }
+            if !is_quote(c) {
+                continue;
+            }
+            let before = char_before(text, at);
+            let next = text[at + 1..].chars().next();
+            // An apostrophe opens a quote only where a value starts, not
+            // inside a word (`O'Brien`).
+            let starts = |c: Option<char>| {
+                argument_ends(c) || matches!(c, Some('=' | ':' | ';' | ',' | '"'))
+            };
+            if before.is_some_and(escapes) {
+                self.unclear = true;
+            } else if self.open == Some(c) {
+                self.open = None;
+                if c == '\'' {
+                    self.unclear = self.before;
+                }
+                // An empty argument (`""`) is clear, other doubled quotes not.
+                let empty =
+                    before == Some(c) && starts(char_before(text, at - 1)) && argument_ends(next);
+                // So is a quote that closes in the middle of a word.
+                let ends = argument_ends(next) || matches!(next, Some('&' | ';' | ','));
+                self.unclear |= (before == Some(c) && !empty) || !ends;
+            } else if self.open.is_some() {
+                // `"it's"` is clear, `'say "x"'` is not.
+                self.before |= c == '"';
+            } else if c == '"' {
+                self.open = Some(c);
+            } else if starts(before) {
+                *self = Self {
+                    open: Some(c),
+                    unclear: true,
+                    before: self.unclear,
+                };
+            }
+        }
+    }
+}
+
+/// How a secret value stands in its line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// An argument, or the rest of one after `--name=`.
+    Argument,
+    /// The same, with the quote opened before the name (`"--name=v"`).
+    QuotedArgument,
+    /// One of several `name=value` parts (URL, connection string).
+    Part,
+    /// The same, in a word that starts with the quote (`"Server=x;Password=v"`).
+    QuotedPart,
+}
+
+/// The part of `text` from `start` on that may belong to a secret value there.
+///
+/// Programs disagree about doubled, escaped and nested quotes, so this never
+/// guesses: a quote ends the value only when every reading agrees, otherwise
+/// the value runs to the end of the line. Hiding too much is harmless.
+fn secret_value(text: &str, start: usize, place: Place, quotes: Quotes) -> (usize, usize) {
+    let line = &text[start..];
+    let line = &line[..line.find(['\r', '\n']).unwrap_or(line.len())];
+    let word_end = line.find(char::is_whitespace).unwrap_or(line.len());
+    let shown = usize::from(line.len() > 1 && line.starts_with(is_quote));
+    let everything = (start + shown, start + line.len());
+    let part = matches!(place, Place::Part | Place::QuotedPart);
+    let inside = quotes.open.is_some() || quotes.unclear;
+
+    // Where `mark`, opened before `from`, closes for every reader.
+    let closing = |from: usize, mark: char| {
+        let at = from + line[from..].find(mark)?;
+        let next = &line[at + 1..];
+        let ends = argument_ends(next.chars().next()) || (part && part_follows(next));
+        let sure = !char_before(line, at).is_some_and(escapes)
+            && (mark == '"' || !line[from..at].contains('"'));
+        (ends && sure).then_some(start + at)
+    };
+
+    if place == Place::QuotedArgument {
+        return match quotes.open {
+            Some(mark) if !quotes.unclear => {
+                closing(0, mark).map_or(everything, |end| (start, end))
+            }
+            _ => everything,
+        };
+    }
+    let quote = line.find(is_quote);
+    let limit = if part && inside { line.len() } else { word_end };
+    if part
+        && let Some((end, _)) = line[..quote.map_or(limit, |q| q.min(limit))]
+            .match_indices(['&', ';', ','])
+            .find(|(at, _)| part_follows(&line[*at..]))
+    {
+        return (start, start + end);
+    }
+    let Some(at) = quote.filter(|q| *q < limit) else {
+        return (start, start + limit);
+    };
+    if quotes.unclear || char_before(line, at).is_some_and(escapes) {
+        return everything;
+    }
+    let mark = if line[at..].starts_with('"') {
+        '"'
+    } else {
+        '\''
+    };
+    match quotes.open {
+        None => {
+            let from = if at == 0 { 1 } else { 0 };
+            closing(at + 1, mark).map_or(everything, |end| (start + from, end))
+        }
+        Some(open) if place == Place::QuotedPart && open == mark => {
+            closing(at, mark).map_or(everything, |end| (start, end))
+        }
+        // The quote around a command, unless another one follows.
+        Some(open) => {
+            let last = open == mark
+                && argument_ends(line[at + 1..].chars().next())
+                && !line[at + 1..].contains(is_quote);
+            if last {
+                (start, start + at)
+            } else {
+                everything
+            }
+        }
+    }
 }
 
 /// What [`redact`] does, with the account name to hide given explicitly.
@@ -161,71 +252,7 @@ impl Redactor {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut secret_next = false;
-        // The quote a masked value runs to, and the one around the current word.
-        let mut open_quote: Option<Quote> = None;
-        let mut outer: Option<char> = None;
-        let mut rest = text;
-        while !rest.is_empty() {
-            let space = rest.len() - rest.trim_start().len();
-            if rest[..space].contains(['\r', '\n']) {
-                outer = None;
-            }
-            // A quote left open (a clipped command line) ends with its line:
-            // it must not hide everything after it.
-            if open_quote.is_some()
-                && let Some(line_end) = rest[..space].find(['\r', '\n'])
-            {
-                open_quote = None;
-                out.push_str(&rest[line_end..space]);
-            } else if open_quote.is_none() {
-                out.push_str(&rest[..space]);
-            }
-            rest = &rest[space..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let token = &rest[..end];
-            rest = &rest[end..];
-            if token.is_empty() {
-                continue;
-            }
-            if let Some(q) = open_quote {
-                let Some((close, after)) = q.closing(token) else {
-                    outer = quote_after(outer, token);
-                    continue;
-                };
-                // What follows the quote may hold another secret.
-                out.push_str(&token[close..after]);
-                outer = quote_after(outer, &token[..after]);
-                open_quote = None;
-                rest = &text[text.len() - rest.len() - (token.len() - after)..];
-                continue;
-            }
-            // A word that starts with the quote opens it anew: the one before was
-            // closed after all (`"C:\dir\" "next word"`).
-            let around = outer.filter(|q| token.len() == 1 || !token.starts_with(*q));
-            outer = quote_after(around, token);
-            if secret_next && !token.starts_with('-') {
-                // `--password "my secret"`: up to the closing quote.
-                open_quote = match Quote::opening(token) {
-                    Some((q, len)) => {
-                        let open = q.closing(&token[len..]).is_none();
-                        out.push_str(if open { &token[..len] } else { "" });
-                        open.then_some(q)
-                    }
-                    // `--password my" secret"`.
-                    None => outer.filter(|_| around.is_none()).map(plain),
-                };
-                out.push_str(MASK);
-                secret_next = false;
-                continue;
-            }
-            let (masked, flag, quote) = token_redacted(token, around);
-            secret_next = flag;
-            open_quote = quote;
-            out.push_str(&masked);
-        }
-        self.hide_user(&out)
+        self.hide_user(&hide_secrets(text))
     }
 
     fn hide_user(&self, text: &str) -> String {
@@ -242,153 +269,189 @@ pub fn redact(text: &str) -> String {
     Redactor::for_current_user().redact(text)
 }
 
-/// One whitespace-free token, masked; whether the next token is the
-/// value of a secret flag (`--password hunter2`, `Bearer abc`); and any
-/// quote a masked value leaves open (`--password="my secret"`). `outer` is the
-/// quote around the token, opened by an earlier one.
-fn token_redacted(token: &str, outer: Option<char>) -> (String, bool, Option<Quote>) {
-    let bare = token.trim_matches(|c| c == '"' || c == '\'');
-    // A flag naming a secret, its value in the next token.
-    let word = token.trim_matches(['"', '\'', '\\']);
-    let flag = word.trim_start_matches(['-', '/']);
-    if word.len() != flag.len() && !flag.contains(['=', ':']) && is_secret_name(flag) {
-        return (token.to_owned(), true, None);
-    }
-    if bare.eq_ignore_ascii_case("bearer") || bare.eq_ignore_ascii_case("basic") {
-        return (token.to_owned(), true, None);
-    }
-    if looks_like_token(bare) {
-        return (token.replacen(bare, MASK, 1), false, None);
-    }
-    let after = quote_after(outer, token);
-    let token = url_credentials(token);
-    let (token, open_quote) = assignments(&token, outer, after);
-    let (token, colon_quote) = colon_flag(&token, outer, after);
-    (token, false, open_quote.or(colon_quote))
-}
+/// Masks passwords, tokens and keys, word by word.
+fn hide_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quotes = Quotes::default();
+    let mut at = 0;
+    // The place of a secret whose name was the word before.
+    let mut named: Option<Place> = None;
+    while at < text.len() {
+        let rest = &text[at..];
+        let space = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..space]);
+        quotes.read(text, at, at + space);
+        at += space;
+        let rest = &text[at..];
+        let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+        if word.is_empty() {
+            break;
+        }
 
-/// `scheme://user:pass@host` without the user and password.
-fn url_credentials(token: &str) -> String {
-    let mut out = String::new();
-    let mut rest = token;
-    while let Some(at) = rest.find("://") {
-        let start = at + 3;
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        if let Some(user_end) = rest[..authority_end].rfind('@') {
+        let bare = word.trim_matches(is_quote);
+        let known = looks_like_token(bare);
+        if let Some(place) = named.take()
+            && !word.starts_with('-')
+            && let (start, end) = secret_value(text, at, place, quotes)
+            // `--auth Bearer abc`: the secret is one word further.
+            && !(is_scheme(bare) && end <= at + word.len())
+        {
+            out.push_str(&text[at..start]);
+            if end > start {
+                out.push_str(MASK);
+            } else if start == at {
+                // Only the quote around the name: the value is still to come.
+                out.push_str(word);
+                named = Some(Place::Argument);
+            }
+            let end = if end == at { at + word.len() } else { end };
+            quotes.read(text, at, end);
+            at = end;
+            continue;
+        }
+
+        let secret = named_secret(word);
+        if let Some((user, host)) = url_credentials(word)
+            && secret.is_none_or(|(value, _)| user < value)
+        {
+            out.push_str(&word[..user]);
             out.push_str(MASK);
-            rest = &rest[user_end..];
+            quotes.read(text, at, at + host);
+            at += host;
+        } else if let Some((value, place)) = secret {
+            let value = at + value;
+            quotes.read(text, at, value);
+            // An apostrophe inside the word before the name (`x'--name=a b'`)
+            // opens a quote for some; one that closed a value does not.
+            let lead = &text[at..value];
+            let inside_word = !argument_ends(char_before(text, at));
+            let lead = lead
+                .strip_prefix(is_quote)
+                .filter(|_| inside_word)
+                .unwrap_or(lead);
+            let place = if quotes.open.is_none() && lead.contains(is_quote) {
+                quotes.unclear = true;
+                Place::QuotedArgument
+            } else {
+                place
+            };
+            let (start, mut end) = secret_value(text, value, place, quotes);
+            // `Authorization=Bearer abc`: the secret is the next word.
+            if is_scheme(&text[start..end]) && text[end..].starts_with([' ', '\t']) {
+                end = start;
+            }
+            // The name is not shown when it is part of a known token.
+            if !known {
+                out.push_str(&text[at..start]);
+            }
+            if known || end > start {
+                out.push_str(MASK);
+            }
+            quotes.read(text, value, end);
+            at = end;
+            // `"/password:" abc`: the secret may be the next word.
+            if value == end && text[value..].starts_with(is_quote) {
+                named = Some(Place::Argument);
+            }
+        } else {
+            quotes.read(text, at, at + word.len());
+            if is_secret_flag(word) || is_scheme(bare) {
+                // `"--password my secret"` as one argument.
+                let quoted = word.trim_start_matches('\\').starts_with(is_quote)
+                    && !word.ends_with(is_quote);
+                named = Some(if quoted {
+                    Place::QuotedArgument
+                } else {
+                    Place::Argument
+                });
+                out.push_str(word);
+            } else if known {
+                out.push_str(&word.replacen(bare, MASK, 1));
+            } else {
+                out.push_str(word);
+            }
+            at += word.len();
         }
     }
-    out.push_str(rest);
     out
 }
 
-/// `name=value` pairs (also inside query strings) with secret names masked,
-/// returning the quote a secret value leaves open. `outer` and `after` are the
-/// quotes open before and after the token.
-fn assignments(token: &str, outer: Option<char>, after: Option<char>) -> (String, Option<Quote>) {
-    let mut out = String::with_capacity(token.len());
-    let chars: Vec<(usize, char)> = token.char_indices().collect();
-    let mut i = 0;
-    let mut copied = 0;
-    let mut open_quote = None;
-    while i < chars.len() {
-        let (pos, c) = chars[i];
-        if c == '=' {
-            let mut j = i;
-            while j > 0 && name_char(chars[j - 1].1) {
-                j -= 1;
-            }
-            let name = &token[chars[j].0.min(pos)..pos];
-            if is_secret_name(name.trim_start_matches(['-', '/'])) {
-                let around = quote_after(outer, &token[..pos]);
-                // A quoted value (`name="v"`) runs to its closing quote, and
-                // so does a flag in quotes of its own (`"--name=v"`).
-                let quote = value_quote(&token[pos + 1..], around);
-                let lead = token[..chars[j].0].trim_end_matches('/');
-                let flag = name.starts_with('-') || lead.len() < chars[j].0;
-                let whole = lead_quote(lead).filter(|_| flag);
-                let start = i + 1 + quote.map_or(0, |(_, len)| len);
-                let quote = quote.map(|(q, _)| q).or(whole);
-                let mut k = start;
-                if let Some(q) = quote {
-                    let from = chars.get(start).map_or(token.len(), |c| c.0);
-                    let end = q
-                        .closing(&token[from..])
-                        .map_or(token.len(), |(end, _)| from + end);
-                    k = chars.partition_point(|c| c.0 < end);
-                } else {
-                    while let Some(&(at, c)) = chars.get(k)
-                        && !value_end(c)
-                        && (around != Some(c) || escaped(token, at, c))
-                    {
-                        k += 1;
-                    }
-                }
-                if k == chars.len() {
-                    // A flag of a command inside quotes (`cmd /c "a --key=v"`)
-                    // ends with its word, a connection string with its quote.
-                    let after = after.filter(|_| !flag || outer.is_none());
-                    open_quote = quote.or(after.map(plain));
-                }
-                if k > start {
-                    let value_at = chars.get(start).map_or(token.len(), |c| c.0);
-                    out.push_str(&token[copied..value_at]);
-                    out.push_str(MASK);
-                    copied = chars.get(k).map_or(token.len(), |c| c.0);
-                    i = k;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    out.push_str(&token[copied..]);
-    (out, open_quote)
+/// A flag naming a secret, its value in the next word (`--password`).
+fn is_secret_flag(word: &str) -> bool {
+    let word = word.trim_matches(['"', '\'', '\\']);
+    let name = word.trim_start_matches(['-', '/']);
+    word.len() != name.len() && !name.contains(['=', ':']) && is_secret_name(name)
 }
 
-/// `/password:hunter2`, `--password:hunter2`, `-pwd:s3cret`, and quoted
-/// variants, with the quote the value leaves open. `outer` and `after` are the
-/// quotes open before and after the token.
-fn colon_flag(token: &str, outer: Option<char>, after: Option<char>) -> (String, Option<Quote>) {
-    // Quotes before the flag, escaped ones (`\"/password:v\"`) too.
-    let lead_len = token.len() - token.trim_start_matches(['"', '\'', '\\']).len();
-    let lead_len = token[..lead_len]
-        .rfind(['"', '\''])
-        .map_or(0, |last| last + 1);
-    let lead = &token[..lead_len];
-    let inner = &token[lead_len..];
-    let prefix_len = inner
-        .bytes()
-        .take_while(|b| matches!(b, b'/' | b'-'))
-        .count();
-    if prefix_len == 0 {
-        return (token.to_owned(), None);
+/// `Bearer abc`, `Basic abc`.
+fn is_scheme(word: &str) -> bool {
+    word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic")
+}
+
+/// Where the user and password of `scheme://user:pass@host` start and end.
+fn url_credentials(word: &str) -> Option<(usize, usize)> {
+    word.match_indices("://").find_map(|(at, _)| {
+        let start = at + 3;
+        let rest = &word[start..];
+        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        authority.rfind('@').map(|end| (start, start + end))
+    })
+}
+
+/// Where the value of the first named secret in one word starts.
+fn named_secret(word: &str) -> Option<(usize, Place)> {
+    let part = word
+        .match_indices('=')
+        .find_map(|(at, _)| assigned(word, at));
+    match (part, colon_flag(word)) {
+        (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
+        (a, b) => a.or(b),
     }
-    let prefix = &inner[..prefix_len];
-    let rest = &inner[prefix_len..];
-    match rest.split_once(':') {
-        Some((name, value)) if !value.is_empty() && is_secret_name(name) => {
-            let quote = value_quote(value, quote_after(outer, lead));
-            let (opening, value) = value.split_at(quote.map_or(0, |(_, len)| len));
-            let quote = quote.map(|(q, _)| q);
-            let open = match quote.or(lead_quote(lead)) {
-                Some(q) => Some(q).filter(|q| q.closing(value).is_none()),
-                None => after.filter(|_| outer.is_none()).map(plain),
-            };
-            // Quotes at the end stay, unless the value goes on.
-            let trail_len = value
-                .bytes()
-                .rev()
-                .take_while(|b| open.is_none() && matches!(b, b'"' | b'\''))
-                .count();
-            let trail = &value[value.len() - trail_len..];
-            (format!("{lead}{prefix}{name}:{opening}{MASK}{trail}"), open)
+}
+
+/// The place of a flag's value, from the text before the flag.
+fn flag_place(lead: &str) -> Place {
+    if lead.trim_end_matches(escapes).ends_with(is_quote) {
+        Place::QuotedArgument
+    } else {
+        Place::Argument
+    }
+}
+
+/// `name=value` with a secret name, also inside query strings; `at` is the
+/// place of its `=`.
+fn assigned(word: &str, at: usize) -> Option<(usize, Place)> {
+    let name = &word[word[..at].trim_end_matches(name_char).len()..at];
+    if !is_secret_name(name.trim_start_matches('-')) {
+        return None;
+    }
+    let before = &word[..at - name.len()];
+    let lead = before.trim_end_matches('/');
+    let flag = name.starts_with('-') || lead.len() < before.len();
+    let alone = lead.trim_matches(['"', '\'', '\\']).is_empty();
+    let place = match flag_place(lead) {
+        Place::Argument if !(flag && alone) => {
+            if word.starts_with('"') {
+                Place::QuotedPart
+            } else {
+                Place::Part
+            }
         }
-        _ => (token.to_owned(), None),
-    }
+        // `"Server=x"` may hold more parts, `x'Password=a b'` is unclear.
+        Place::QuotedArgument if !flag && lead.ends_with('"') => Place::QuotedPart,
+        place => place,
+    };
+    Some((at + 1, place))
+}
+
+/// `/password:hunter2`, `--password:hunter2`, `-pwd:s3cret`, also in quotes.
+fn colon_flag(word: &str) -> Option<(usize, Place)> {
+    let lead = word.len() - word.trim_start_matches(['"', '\'', '\\']).len();
+    let lead = word[..lead].rfind(is_quote).map_or(0, |last| last + 1);
+    let (name, value) = word[lead..].split_once(':')?;
+    let flag = name.trim_start_matches(['/', '-']);
+    (flag.len() < name.len() && !value.is_empty() && is_secret_name(flag))
+        .then(|| (word.len() - value.len(), flag_place(&word[..lead])))
 }
 
 /// A well-known key or token, a JWT, or a long opaque string.
@@ -707,20 +770,20 @@ mod tests {
             (r#"t "--token=a;b'c d" -v"#, r#"t "--token=[redacted]" -v"#),
             (
                 r#"t "Password=it's my;Database=d" -v"#,
-                r#"t "Password=[redacted]" -v"#,
+                r#"t "Password=[redacted]"#,
             ),
             // Escaped quotes, and quotes opened inside the value.
             (
                 r#"t /password:"ab\"cd ef" -v"#,
-                r#"t /password:"[redacted]" -v"#,
+                r#"t /password:"[redacted]"#,
             ),
             (
                 r#"t --password="ab\"cd ef" -v"#,
-                r#"t --password="[redacted]" -v"#,
+                r#"t --password="[redacted]"#,
             ),
             (
                 r#"t --password "ab\"cd ef" -v"#,
-                r#"t --password "[redacted]" -v"#,
+                r#"t --password "[redacted]"#,
             ),
             (
                 r#"t /password:my" secret" -v"#,
@@ -751,80 +814,224 @@ mod tests {
         }
     }
 
+    /// Where programs disagree about the quotes, the rest of the line goes too.
     #[test]
     fn hides_secrets_in_nested_and_unclear_quotes() {
         for (text, masked) in [
             // A quote right after the name opens the value inside quotes too.
             (
                 r#"cmd /c "t --password="hunter2"" -v"#,
-                r#"cmd /c "t --password="[redacted]"" -v"#,
+                r#"cmd /c "t --password="[redacted]"#,
             ),
             (
                 r#"cmd /c "t --password="my secret" -v""#,
-                r#"cmd /c "t --password="[redacted]" -v""#,
+                r#"cmd /c "t --password="[redacted]"#,
             ),
             (
                 r#"cmd /c ""C:\a b\x.exe" --password="hunter2"""#,
-                r#"cmd /c ""C:\a b\x.exe" --password="[redacted]"""#,
+                r#"cmd /c ""C:\a b\x.exe" --password="[redacted]"#,
             ),
             // A folder's last backslash looks like an escaped quote.
             (
                 r#""C:\dir\" --password="hunter2" -v"#,
-                r#""C:\dir\" --password="[redacted]" -v"#,
+                r#""C:\dir\" --password="[redacted]"#,
             ),
             (
                 r#""C:\dir\" "--password=my secret" -v"#,
-                r#""C:\dir\" "--password=[redacted]" -v"#,
+                r#""C:\dir\" "--password=[redacted]"#,
             ),
             (
                 r#""C:\dir\" "/password:my secret" -v"#,
-                r#""C:\dir\" "/password:[redacted]" -v"#,
+                r#""C:\dir\" "/password:[redacted]"#,
             ),
             // A stray apostrophe.
             (
                 r#"'x "--password=my secret" -v"#,
-                r#"'x "--password=[redacted]" -v"#,
+                r#"'x "--password=[redacted]"#,
             ),
             (
                 r#"'x "/password:my secret" -v"#,
-                r#"'x "/password:[redacted]" -v"#,
+                r#"'x "/password:[redacted]"#,
             ),
             (
                 r#"cmd /c "t \"--password=my secret\" -v""#,
-                r#"cmd /c "t \"--password=[redacted]\" -v""#,
+                r#"cmd /c "t \"--password=[redacted]"#,
             ),
             (
                 r#"cmd /c "t \"/password:my secret\" -v""#,
-                r#"cmd /c "t \"/password:[redacted]\" -v""#,
+                r#"cmd /c "t \"/password:[redacted]"#,
             ),
             (
                 r#"cmd /c "t \"--password\" \"my secret\" -v""#,
-                r#"cmd /c "t \"--password\" \"[redacted]\" -v""#,
+                r#"cmd /c "t \"--password\" [redacted]"#,
             ),
             // An empty pair of quotes before the flag.
             (
                 r#"t ""--password=my" secret" -v"#,
-                r#"t ""--password=[redacted]" -v"#,
+                r#"t ""--password=[redacted]"#,
             ),
             // Escaped quotes around the value.
             (
                 r#"cmd /c "t --password=\"my secret\" -v""#,
-                r#"cmd /c "t --password=\"[redacted]\" -v""#,
+                r#"cmd /c "t --password=[redacted]"#,
             ),
             (
                 r#"cmd /c "t /password:\"my secret\" -v""#,
-                r#"cmd /c "t /password:\"[redacted]\" -v""#,
+                r#"cmd /c "t /password:[redacted]"#,
             ),
             (
                 r#"cmd /c "t --password \"my secret\" -v""#,
-                r#"cmd /c "t --password \"[redacted]\" -v""#,
+                r#"cmd /c "t --password [redacted]"#,
             ),
             (
                 r#"cmd /c "t --password=\"my secret" -v"#,
-                r#"cmd /c "t --password=\"[redacted]" -v"#,
+                r#"cmd /c "t --password=[redacted]"#,
             ),
         ] {
             assert_eq!(r(text), masked, "{text}");
         }
+    }
+
+    /// Every reading of a quoted value stays hidden: each `S1`…`S3` belongs to
+    /// the secret for at least one of the programs that read command lines.
+    #[test]
+    fn never_shows_a_part_of_a_quoted_secret() {
+        let values = [
+            "S1",
+            r#""S1 S2""#,
+            "'S1 S2'",
+            r#"" S1 S2 ""#,
+            r#""S1""S2 S3""#,
+            r#""S1"" S2""#,
+            r#""S1""S2" S3""#,
+            r#""S1""" S2""#,
+            r#""S1"""S2" S3""#,
+            r#""""S1 S2""""#,
+            r#""S1\"S2 S3""#,
+            r#""S1\"S2" S3""#,
+            r#"\"S1" S2""#,
+            r#""S1 S2\\""#,
+            r#"S1" S2""#,
+            r#"S1"S2 S3""#,
+            r#""S1"S2"#,
+            r#""S1 S2"S3"#,
+            r#""S1"S2" S3""#,
+            r#""S1'S2 S3""#,
+            "'S1''S2 S3'",
+            r#"'S1"a' S2""#,
+            r#""S1;S2 S3""#,
+        ];
+        let forms = [
+            "--password=V",
+            "--password V",
+            "/password:V",
+            "Password=V",
+            "Server=x;Password=V",
+            r#""--password" V"#,
+            // An apostrophe in the word, an empty value and an escape.
+            "x'--password=S1 S2'",
+            "x'Password=S1 S2'",
+            r#""/password:" S1"#,
+            r#""Password=" S1"#,
+            r#""\--password=S1 S2""#,
+        ];
+        // The quote stands before the name.
+        let quoted_values = [
+            "S1 S2",
+            "S1;S2 S3",
+            "Bearer S1 S2",
+            "S1'S2 S3",
+            r#"S1""S2 S3"#,
+            r#"S1\"S2 S3"#,
+            r#"S1"S2"#,
+            r#"S1"S2" S3"#,
+            r#"S1"""S2" S3"#,
+        ];
+        let quoted_forms = [
+            r#""--password=V""#,
+            r#""/password:V""#,
+            r#""Password=V""#,
+            r#""--password V""#,
+        ];
+        let commands = [
+            "t A",
+            r#""C:\a b\t.exe" A"#,
+            r#""C:\dir\" A"#,
+            "'x A",
+            "O'Brien A",
+            r#"t "" A"#,
+            r#"cmd /c "t A""#,
+            r#"cmd /c ""C:\a b\t.exe" A""#,
+            "sh -c 't A'",
+        ];
+        let arguments = forms
+            .iter()
+            .flat_map(|f| values.iter().map(move |v| f.replace('V', v)))
+            .chain(
+                quoted_forms
+                    .iter()
+                    .flat_map(|f| quoted_values.iter().map(move |v| f.replace('V', v))),
+            );
+        for argument in arguments {
+            for command in commands {
+                for tail in ["", " --port=80", r#" "other arg""#] {
+                    let inner = format!("{argument}{tail}");
+                    for text in [
+                        command.replace('A', &argument) + tail,
+                        command.replace('A', &inner),
+                        command.replace('A', &inner.replace('"', "\\\"")),
+                    ] {
+                        let masked = r(&text);
+                        assert!(
+                            !["S1", "S2", "S3"].iter().any(|s| masked.contains(s)),
+                            "{text} => {masked}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clear quotes hide the value only.
+    #[test]
+    fn keeps_what_follows_a_clearly_quoted_secret() {
+        for argument in [
+            "--password=S1",
+            r#"--password="S1 S2""#,
+            r#"--password "S1 S2""#,
+            r#""--password=S1 S2""#,
+            r#""/password:S1 S2""#,
+            r#""Server=x;Password=S1 S2""#,
+            "Password='S1 S2'",
+        ] {
+            for command in ["t", r#""C:\a b\t.exe""#, r#"t "" -x"#, "t 'a b'"] {
+                let masked = r(&format!(r#"{command} {argument} --port=80 "other arg""#));
+                assert!(
+                    masked.ends_with(r#" --port=80 "other arg""#) && !masked.contains("S1"),
+                    "{masked}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hides_the_word_after_an_authorization_scheme() {
+        for text in [
+            "t --auth Bearer S1 -v",
+            "t Authorization=Bearer S1 -v",
+            "t --token Basic S1 -v",
+        ] {
+            let masked = r(text);
+            assert!(
+                !masked.contains("S1") && masked.ends_with(" -v"),
+                "{masked}"
+            );
+        }
+        // A separator may belong to the password.
+        assert_eq!(r("t --password=ab;S2,S3 -v"), "t --password=[redacted] -v");
+        assert_eq!(
+            r("db Password=ab;S2;Database=d"),
+            "db Password=[redacted];Database=d"
+        );
     }
 }
