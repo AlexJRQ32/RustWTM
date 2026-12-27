@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.46.7] - 2026-12-27
+
+[Release scope and validation](docs/0.46.7-review.md)
+
+### Changed
+
+- **The service rests while nobody looks**: with the window closed or
+  minimized and the computer calm, it reads the processes every two seconds
+  instead of every second. It goes back to every second at once when the CPU
+  or memory gets busy or a limited app starts. The tray and the desktop monitor
+  then update every two seconds as well.
+- Reading the network adapters costs the service less. An adapter that has just
+  connected may appear up to five seconds later.
+
 ## [0.46.6] - 2026-12-27
 
 [Release scope and validation](docs/0.46.6-review.md)
