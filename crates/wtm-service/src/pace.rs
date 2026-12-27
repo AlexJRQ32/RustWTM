@@ -13,7 +13,7 @@ use wtm_sys::system::{self, CpuTimes};
 const DEFAULT_INTERVAL_MS: u64 = 1000;
 /// CPU load, in percent, from which every sample is taken: below where the
 /// governor and the rescue begin to count. It is measured every second.
-const BUSY_CPU: f32 = 75.0;
+const BUSY_CPU: f32 = 85.0;
 /// Physical memory in use, in percent, from which every sample is taken.
 const BUSY_MEMORY: u32 = 80;
 /// Clients asking for the process list at least this often show it live. A
