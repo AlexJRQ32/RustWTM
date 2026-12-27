@@ -296,6 +296,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
             .warn(None, format!("Telegram bot unavailable: {e}"));
     }
     let mut sampler = Sampler::new();
+    let mut pace = crate::pace::Pace::default();
     // Network bytes per process (ETW). The session name carries our PID so a
     // test run never stops the installed service's session.
     stop_trace_orphans();
@@ -516,6 +517,12 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
                     config_error = Some(e.to_string());
                 }
             }
+        }
+
+        // The first two samples give the first rates.
+        let measured = last_snapshot.as_ref().is_some_and(|s| s.interval.is_some());
+        if pace.rest(&config, &shared.viewers, rescue.engaged()) && measured {
+            continue;
         }
 
         let snap = match sampler.sample() {

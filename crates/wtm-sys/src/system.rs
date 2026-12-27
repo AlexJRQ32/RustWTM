@@ -58,6 +58,20 @@ pub fn cpu_times() -> Result<CpuTimes> {
     })
 }
 
+/// The load between two readings, in percent.
+pub fn cpu_percent(prev: CpuTimes, now: CpuTimes) -> f32 {
+    let idle = now.idle.saturating_sub(prev.idle);
+    // Kernel time includes idle time.
+    let total = now
+        .kernel
+        .saturating_sub(prev.kernel)
+        .saturating_add(now.user.saturating_sub(prev.user));
+    if total == 0 {
+        return 0.0;
+    }
+    ((total.saturating_sub(idle)) as f64 / total as f64 * 100.0) as f32
+}
+
 /// Cumulative times of each logical processor of the calling thread's
 /// processor group (all of them on machines with up to 64).
 pub fn per_cpu_times() -> Result<Vec<CpuTimes>> {
@@ -317,6 +331,25 @@ mod tests {
             }
         }
         assert_eq!(net_adapter(u64::MAX), None);
+    }
+
+    #[test]
+    fn cpu_percent_math() {
+        let a = CpuTimes {
+            idle: 100,
+            kernel: 200,
+            user: 100,
+            ..Default::default()
+        };
+        let b = CpuTimes {
+            idle: 175,
+            kernel: 300,
+            user: 200,
+            ..Default::default()
+        };
+        // total = 100 + 100, idle = 75 -> 62.5% busy
+        assert_eq!(cpu_percent(a, b), 62.5);
+        assert_eq!(cpu_percent(a, a), 0.0);
     }
 
     #[test]

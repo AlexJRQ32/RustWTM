@@ -433,6 +433,11 @@ impl Rescue {
         })
     }
 
+    /// Whether a rescue is under way.
+    pub fn engaged(&self) -> bool {
+        self.policy.engaged()
+    }
+
     /// What clients show while the rescue core is engaged.
     pub fn summary(&self) -> Option<RescueStatus> {
         let split = self.split.as_ref().filter(|_| self.policy.engaged())?;

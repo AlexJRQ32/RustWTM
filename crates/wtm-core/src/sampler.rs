@@ -219,7 +219,7 @@ impl Sampler {
             cpu_percent: self
                 .prev
                 .as_ref()
-                .map_or(0.0, |p| system_cpu_percent(p.cpu, cpu)),
+                .map_or(0.0, |p| system::cpu_percent(p.cpu, cpu)),
             logical_cpus: self.logical_cpus,
             memory_total: mem.total_phys,
             memory_available: mem.avail_phys,
@@ -242,7 +242,7 @@ impl Sampler {
                     .cores
                     .iter()
                     .zip(&cores)
-                    .map(|(&a, &b)| system_cpu_percent(a, b))
+                    .map(|(&a, &b)| system::cpu_percent(a, b))
                     .collect();
             }
             if let (Some(a), Some(b)) = (&prev.net, &net)
@@ -400,19 +400,6 @@ fn adapter_rates(
         .collect()
 }
 
-fn system_cpu_percent(prev: CpuTimes, now: CpuTimes) -> f32 {
-    let idle = now.idle.saturating_sub(prev.idle);
-    // Kernel time includes idle time.
-    let total = now
-        .kernel
-        .saturating_sub(prev.kernel)
-        .saturating_add(now.user.saturating_sub(prev.user));
-    if total == 0 {
-        return 0.0;
-    }
-    ((total.saturating_sub(idle)) as f64 / total as f64 * 100.0) as f32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,25 +453,6 @@ mod tests {
             "no average over the pause"
         );
         assert!(s.sample().unwrap().interval.is_some());
-    }
-
-    #[test]
-    fn system_cpu_percent_math() {
-        let a = CpuTimes {
-            idle: 100,
-            kernel: 200,
-            user: 100,
-            ..Default::default()
-        };
-        let b = CpuTimes {
-            idle: 175,
-            kernel: 300,
-            user: 200,
-            ..Default::default()
-        };
-        // total = 100 + 100, idle = 75 -> 62.5% busy
-        assert_eq!(system_cpu_percent(a, b), 62.5);
-        assert_eq!(system_cpu_percent(a, a), 0.0);
     }
 
     #[test]
@@ -641,6 +609,6 @@ mod tests {
             user: 100,
             ..Default::default()
         };
-        assert!((system_cpu_percent(CpuTimes::default(), b) - 100.0).abs() < 0.01);
+        assert!((system::cpu_percent(CpuTimes::default(), b) - 100.0).abs() < 0.01);
     }
 }

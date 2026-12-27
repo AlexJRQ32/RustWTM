@@ -31,6 +31,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Shared {
     pub hardware: crate::hardware::HardwareHub,
     pub snapshot: RwLock<Option<Arc<Snapshot>>>,
+    /// Tells whether a client shows the snapshots live.
+    pub viewers: crate::pace::Viewers,
     pub status: RwLock<Status>,
     pub events: EventLog,
     /// Current long-term findings.
@@ -409,6 +411,7 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
             Request::Hello { .. } => Response::Error("already connected".into()),
             Request::Snapshot => match read_lock(&shared.snapshot) {
                 Some(s) => {
+                    shared.viewers.asked(std::time::Instant::now());
                     let res = write_frame_with(&mut conn, &borrowed(SNAPSHOT, &*s), &mut write_buf);
                     trim_buf(&mut write_buf);
                     res?;

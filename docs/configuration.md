@@ -18,7 +18,7 @@ logical processor busy). On a 16-thread CPU one fully busy core is 6.25%.
 | Key | Default | Meaning |
 |---|---|---|
 | `dry_run` | `true` | Log what would be done without touching processes. Manual commands from the GUI/CLI are always executed. |
-| `sample_interval_ms` | `1000` | Sampling period (minimum 100). |
+| `sample_interval_ms` | `1000` | Sampling period (minimum 100). At the default the service samples every two seconds while no window shows processes, the CPU is below 75 %, memory below 80 % and the kill list is empty. |
 | `history_days` | `30` | Days of per-minute program history kept. Device history is kept for a week whatever this says. |
 | `block` | `[]` | Programs prevented from starting, see below. |
 

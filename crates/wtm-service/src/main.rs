@@ -22,6 +22,7 @@ mod hardware;
 mod history;
 mod ipc_server;
 mod logging;
+mod pace;
 mod rescue;
 mod service;
 #[cfg(feature = "telegram")]

@@ -331,6 +331,12 @@ impl StartProbe {
     /// True when something started, on the first call, and always where
     /// Windows does not offer the list: then only a snapshot can tell.
     pub fn started(&mut self) -> bool {
+        self.started_where(|_| true)
+    }
+
+    /// Like [`started`](Self::started), for processes whose image name
+    /// `matters`. One whose name cannot be read does.
+    pub fn started_where(&mut self, mut matters: impl FnMut(&str) -> bool) -> bool {
         if !self.supported {
             return true;
         }
@@ -354,7 +360,24 @@ impl StartProbe {
                     .cast::<ntapi::SystemBasicProcessInformation>()
             };
             me |= entry.unique_process_id as usize as u32 == std::process::id();
-            new |= !self.seen.contains(&entry.sequence_number);
+            if !new && !self.seen.contains(&entry.sequence_number) {
+                let name = &entry.image_name;
+                let start = (name.buffer as usize).wrapping_sub(base as usize);
+                let inside = start
+                    .checked_add(usize::from(name.length))
+                    .is_some_and(|end| end <= len);
+                new = !inside || !start.is_multiple_of(2) || {
+                    // SAFETY: the text lies inside the buffer (checked above)
+                    // and is aligned; `length` is in bytes.
+                    let chars = unsafe {
+                        std::slice::from_raw_parts(
+                            base.add(start).cast::<u16>(),
+                            usize::from(name.length) / 2,
+                        )
+                    };
+                    matters(&crate::utf16_lossy(chars))
+                };
+            }
             now.insert(entry.sequence_number);
             let next = entry.next_entry_offset as usize;
             if next == 0 {
@@ -452,6 +475,19 @@ mod tests {
         // Other programs may start at any time, but not before every poll.
         let quiet = (0..200).any(|_| !probe.started());
         assert!(quiet || !probe.supported);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Only the names that matter count, and each start once.
+        let mut named = StartProbe::default();
+        named.started();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(named.started_where(|n| n.eq_ignore_ascii_case("ping.exe")));
+        assert!(!named.started_where(|n| n == "no-such-program.exe") || !named.supported);
         let _ = child.kill();
         let _ = child.wait();
 
