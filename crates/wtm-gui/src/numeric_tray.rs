@@ -33,6 +33,10 @@ impl Preferences {
         u64::from(self.seconds.clamp(1, 30))
     }
 }
+/// How often the temperature number asks for the sensors: every device is read
+/// for it. Two of these must stay below the age at which a reading is stale,
+/// as each request gets the reading that the one before started.
+pub const TEMPERATURE_EVERY: std::time::Duration = std::time::Duration::from_secs(4);
 pub const SIZE: usize = 32;
 pub const LABELS: [&str; 3] = [
     "CPU usage number",

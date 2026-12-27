@@ -24,6 +24,8 @@ enum Message {
         Sender<Result<(), String>>,
     ),
     RevokeCooling,
+    /// A client asked for the sensors.
+    Read,
     Stop(Sender<()>),
 }
 
@@ -191,6 +193,18 @@ fn log(events: Option<&EventLog>, lines: Vec<(EventLevel, String)>) {
     }
 }
 
+/// Longest time between two readings while a fan is controlled.
+const CONTROL_EVERY: Duration = Duration::from_secs(2);
+/// Clients asking more often than this get the same reading.
+const READ_AGAIN: Duration = Duration::from_millis(1500);
+
+/// How long the worker waits for a message before it reads by itself; as long
+/// as it takes when no fan is controlled. One reading asks every device, which
+/// costs tens of milliseconds.
+fn next_reading(controlling: bool, last: Option<Duration>) -> Option<Duration> {
+    controlling.then(|| CONTROL_EVERY.saturating_sub(last.unwrap_or(CONTROL_EVERY)))
+}
+
 /// The helper may stop: nobody asked for `after` and no fan is controlled.
 fn idle(last_request: Instant, controlling: bool, after: Duration) -> bool {
     !controlling && last_request.elapsed() >= after
@@ -271,12 +285,19 @@ impl HardwareHub {
                     }
                     current
                 };
+                let mut last_reading: Option<Instant> = None;
                 loop {
-                    let message = rx.recv_timeout(Duration::from_secs(2));
+                    let since = last_reading.map(|at| at.elapsed());
+                    let message = match next_reading(!profiles.is_empty(), since) {
+                        Some(wait) => rx.recv_timeout(wait),
+                        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    };
                     let authorized_revision = revoke_if_needed(&mut reader, &mut profiles, &mut applied);
                     match message {
                         Ok(Message::Stop(reply)) => { for id in profiles.keys() {let _=reader.set(id,None);} drop(reader); let _=reply.send(()); return; }
                         Ok(Message::RevokeCooling) => continue,
+                        Ok(Message::Read) if since.is_some_and(|s| s < READ_AGAIN) => continue,
+                        Ok(Message::Read) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok(Message::Set(id, profile, request_revision, deadline, reply)) => {
                             if Instant::now() >= deadline {let _=reply.send(Err("Cooling request expired before execution".into()));continue;}
@@ -318,6 +339,7 @@ impl HardwareHub {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                     controlling.store(!profiles.is_empty(), Ordering::Relaxed);
+                    last_reading = Some(Instant::now());
                     match reader.sample() {
                         Ok(mut snapshot) => {
                             let authorized_revision = revoke_if_needed(&mut reader, &mut profiles, &mut applied);
@@ -370,9 +392,12 @@ impl HardwareHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
+    /// The latest reading; asking for it starts the next one.
     pub fn snapshot(&self) -> HardwareReport {
         self.requested();
-        self.worker()
+        let worker = self.worker();
+        let _ = worker.sender.send(Message::Read);
+        worker
             .state
             .report
             .read()
@@ -657,6 +682,17 @@ mod tests {
     }
 
     #[test]
+    fn reads_when_asked_and_steadily_only_for_a_fan() {
+        assert_eq!(next_reading(false, None), None);
+        assert_eq!(next_reading(false, Some(Duration::from_secs(60))), None);
+        // Requests in between do not put off the next reading.
+        assert_eq!(next_reading(true, None), Some(Duration::ZERO));
+        let after = |ms| next_reading(true, Some(Duration::from_millis(ms)));
+        assert_eq!(after(500), Some(Duration::from_millis(1500)));
+        assert_eq!(after(9_000), Some(Duration::ZERO));
+    }
+
+    #[test]
     fn idle_needs_quiet_clients_and_no_fan_control() {
         let long_ago = Instant::now() - Duration::from_secs(60);
         let after = Duration::from_secs(30);
@@ -694,6 +730,7 @@ mod tests {
         finish.send(()).unwrap();
         late_sample.join().unwrap();
         assert_eq!(hub.snapshot().provider, "new");
+        assert!(matches!(new_messages.try_recv(), Ok(Message::Read)));
         hub.stop_if_idle(Duration::ZERO);
         assert!(hub.worker.lock().unwrap().is_some());
         assert!(matches!(

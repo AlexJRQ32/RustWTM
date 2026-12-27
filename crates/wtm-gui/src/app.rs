@@ -1256,11 +1256,9 @@ impl eframe::App for App {
         drop(data);
         let now = self.state.reload_now();
         if tray.temperature_active()
-            && self
-                .state
-                .last_load
-                .get(&Panel::Sensors)
-                .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(2))
+            && self.state.last_load.get(&Panel::Sensors).is_none_or(|at| {
+                now.saturating_duration_since(*at) >= crate::numeric_tray::TEMPERATURE_EVERY
+            })
         {
             self.state.last_load.insert(Panel::Sensors, now);
             self.backend.send(UiCommand::Load(Panel::Sensors));
