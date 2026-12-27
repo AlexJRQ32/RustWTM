@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use wtm_sys::disk::DiskSampler;
 use wtm_sys::gpu::GpuSampler;
 use wtm_sys::process::{ProcessSnapshotter, RawProcess, StartProbe};
-use wtm_sys::system::{self, CpuTimes, NetAdapter, NetCounters};
+use wtm_sys::system::{self, CpuTimes, NetAdapter, NetCounters, NetReader};
 
 use crate::model::{NetAdapterUsage, ProcessInfo, Snapshot, SystemStats};
 
@@ -16,6 +16,7 @@ pub struct Sampler {
     gpu: Option<GpuSampler>,
     /// None on systems without disk performance counters.
     disks: Option<DiskSampler>,
+    net: NetReader,
     logical_cpus: u32,
     prev: Option<Previous>,
     /// Network bytes per process; needs administrator rights.
@@ -165,6 +166,7 @@ impl Sampler {
             snapshotter: ProcessSnapshotter::new(),
             gpu: GpuSampler::new().ok(),
             disks: DiskSampler::new().ok(),
+            net: NetReader::default(),
             logical_cpus: system::logical_cpu_count(),
             prev: None,
             net_trace: None,
@@ -201,7 +203,7 @@ impl Sampler {
         let cpu = system::cpu_times()?;
         let mem = system::memory_status()?;
         let cores = system::per_cpu_times().unwrap_or_default();
-        let net = system::net_adapters().ok();
+        let net = self.net.read().ok();
         let mut gpu = self
             .gpu
             .as_mut()
@@ -534,9 +536,11 @@ mod tests {
         part("  GPU counters", &mut || drop(gpu.sample().unwrap()));
         let mut disks = DiskSampler::new().unwrap();
         part("  disk counters", &mut || drop(disks.sample().unwrap()));
-        part("  network adapters", &mut || {
+        part("  all network adapters", &mut || {
             drop(system::net_adapters().unwrap());
         });
+        let mut net = NetReader::default();
+        part("  network adapters", &mut || drop(net.read().unwrap()));
         part("  processors", &mut || {
             drop(system::per_cpu_times().unwrap());
             system::cpu_times().unwrap();

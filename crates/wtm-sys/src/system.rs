@@ -1,9 +1,13 @@
 //! System-wide CPU and memory counters.
 
+use std::time::{Duration, Instant};
+
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
-use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetIfEntry2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+};
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetActiveProcessorCount, GetSystemTimes};
 
@@ -133,29 +137,79 @@ pub fn net_adapters() -> Result<Vec<NetAdapter>> {
     unsafe {
         let rows =
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-        // Virtual adapters (switches, filters) would count traffic twice.
-        for row in rows
-            .iter()
-            .filter(|r| {
-                r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 && r.OperStatus == IfOperStatusUp
-            })
-            .take(MAX_ADAPTERS)
-        {
-            adapters.push(NetAdapter {
-                luid: row.InterfaceLuid.Value,
-                alias: wide_text(&row.Alias),
-                description: wide_text(&row.Description),
-                if_type: row.Type,
-                link_speed: row.ReceiveLinkSpeed.max(row.TransmitLinkSpeed),
-                counters: NetCounters {
-                    received: row.InOctets,
-                    sent: row.OutOctets,
-                },
-            });
-        }
+        adapters.extend(rows.iter().filter_map(adapter).take(MAX_ADAPTERS));
         FreeMibTable(table.cast());
     }
     Ok(adapters)
+}
+
+/// The adapter of one row; None when it is virtual (switches and filters
+/// would count traffic twice) or not up.
+fn adapter(row: &MIB_IF_ROW2) -> Option<NetAdapter> {
+    let hardware = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+    // SAFETY: both members of the LUID union are plain integers.
+    let luid = unsafe { row.InterfaceLuid.Value };
+    (hardware && row.OperStatus == IfOperStatusUp).then(|| NetAdapter {
+        luid,
+        alias: wide_text(&row.Alias),
+        description: wide_text(&row.Description),
+        if_type: row.Type,
+        link_speed: row.ReceiveLinkSpeed.max(row.TransmitLinkSpeed),
+        counters: NetCounters {
+            received: row.InOctets,
+            sent: row.OutOctets,
+        },
+    })
+}
+
+/// One adapter read again; None when it is gone or down.
+fn net_adapter(luid: u64) -> Option<NetAdapter> {
+    let mut row = MIB_IF_ROW2 {
+        InterfaceLuid: NET_LUID_LH { Value: luid },
+        ..Default::default()
+    };
+    // SAFETY: `row` is valid and names the interface by its LUID.
+    unsafe { GetIfEntry2(&mut row).ok().ok()? };
+    adapter(&row)
+}
+
+/// How long [`NetReader`] may miss an adapter that has come up.
+const ADAPTER_LIST_AGE: Duration = Duration::from_secs(5);
+
+/// Reads [`net_adapters`] repeatedly for less. Windows lists dozens of
+/// interfaces of which a few are up and physical, so between two lists only
+/// those are read.
+#[derive(Debug, Default)]
+pub struct NetReader {
+    listed: Option<Instant>,
+    luids: Vec<u64>,
+}
+
+impl NetReader {
+    pub fn read(&mut self) -> Result<Vec<NetAdapter>> {
+        self.read_with(Instant::now(), net_adapters, net_adapter)
+    }
+
+    fn read_with(
+        &mut self,
+        now: Instant,
+        list: impl FnOnce() -> Result<Vec<NetAdapter>>,
+        one: impl FnMut(u64) -> Option<NetAdapter>,
+    ) -> Result<Vec<NetAdapter>> {
+        if self
+            .listed
+            .is_some_and(|at| now.saturating_duration_since(at) < ADAPTER_LIST_AGE)
+            // One that went away: another may have taken its place.
+            && let Some(adapters) = self.luids.iter().copied().map(one).collect()
+        {
+            return Ok(adapters);
+        }
+        self.listed = None;
+        let adapters = list()?;
+        self.luids = adapters.iter().map(|a| a.luid).collect();
+        self.listed = Some(now);
+        Ok(adapters)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -206,6 +260,63 @@ mod tests {
         }
         assert_eq!(wide_text(&buf), "Wi-Fi");
         assert_eq!(wide_text(&[0x41, 0x42]), "AB", "no terminator");
+    }
+
+    #[test]
+    fn adapters_are_listed_again_when_one_goes_or_the_list_is_old() {
+        let a = |luid, received| NetAdapter {
+            luid,
+            counters: NetCounters { received, sent: 0 },
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut reader = NetReader::default();
+        let unread = |_| -> Option<NetAdapter> { panic!("nothing is known yet") };
+        let first = reader.read_with(start, || Ok(vec![a(1, 10), a(2, 20)]), unread);
+        assert_eq!(first.unwrap(), [a(1, 10), a(2, 20)]);
+        // Only the known ones are read, in their order.
+        let unlisted = || -> Result<Vec<NetAdapter>> { panic!("the list is new") };
+        let soon = start + Duration::from_secs(1);
+        let again = reader.read_with(soon, unlisted, |luid| Some(a(luid, luid * 100)));
+        assert_eq!(again.unwrap(), [a(1, 100), a(2, 200)]);
+        // One is gone: the list is read at once.
+        let gone = reader.read_with(
+            soon,
+            || Ok(vec![a(3, 7)]),
+            |luid| (luid != 2).then(|| a(luid, 0)),
+        );
+        assert_eq!(gone.unwrap(), [a(3, 7)]);
+        // An old list is read again, a failed one is not kept.
+        let later = soon + ADAPTER_LIST_AGE;
+        let failed = || {
+            Err(Error::Nt {
+                call: "test",
+                status: 1,
+            })
+        };
+        assert!(reader.read_with(later, failed, |l| Some(a(l, 0))).is_err());
+        let back = reader.read_with(later, || Ok(vec![a(4, 1)]), |l| Some(a(l, 0)));
+        assert_eq!(back.unwrap(), [a(4, 1)]);
+    }
+
+    #[test]
+    fn an_adapter_read_alone_is_the_listed_one() {
+        for listed in net_adapters().unwrap() {
+            // It may go down in between.
+            if let Some(one) = net_adapter(listed.luid) {
+                assert_eq!(
+                    (one.luid, &one.alias, &one.description, one.if_type),
+                    (
+                        listed.luid,
+                        &listed.alias,
+                        &listed.description,
+                        listed.if_type
+                    )
+                );
+                assert!(one.counters.received >= listed.counters.received);
+            }
+        }
+        assert_eq!(net_adapter(u64::MAX), None);
     }
 
     #[test]
