@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.46.8] - 2026-12-27
+
+[Release scope and validation](docs/0.46.8-review.md)
+
+### Changed
+
+- **The service rests on a busier computer too**: with the window closed or
+  minimized it reads the processes every two seconds up to 85 % CPU load, not
+  only up to 75 %.
+- **The temperature number in the tray costs less**: it is read every four
+  seconds instead of every two, because every device is asked for it. The
+  Sensors page and fan control keep their pace.
+
 ## [0.46.7] - 2026-12-27
 
 [Release scope and validation](docs/0.46.7-review.md)
