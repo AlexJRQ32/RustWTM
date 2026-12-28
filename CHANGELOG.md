@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **"Visible window refresh" now also lowers the load of the service**: the
+  window asked for every process each second, whatever was chosen. It now asks
+  as often as chosen, so with three seconds or more the service rests as it
+  does for a closed window. The graphs still get every reading, and after a
+  change you make the list is read every second for five seconds.
+
 ## [0.46.8] - 2026-12-27
 
 [Release scope and validation](docs/0.46.8-review.md)

@@ -80,6 +80,13 @@ pub fn out_of_sight(ctx: &egui::Context, window: isize) -> Option<std::time::Dur
         && (!wtm_core::window::is_visible(window) || wtm_sys::window::is_minimized(window)))
     .then(|| std::time::Duration::from_secs(cadence(ctx, window)))
 }
+/// How often the process list is read: the interval chosen for where the
+/// window is. None while it is on the screen and follows every second.
+pub fn reading_interval(ctx: &egui::Context, window: isize) -> Option<std::time::Duration> {
+    let seconds = cadence(ctx, window);
+    (seconds > 1 || out_of_sight(ctx, window).is_some())
+        .then(|| std::time::Duration::from_secs(seconds))
+}
 /// Whether the window's "always on top" state must be set: when the option
 /// changed, or when it is on and the window lost it. While the option is off
 /// the window is left alone, so a brief bring-to-front is not undone early.
@@ -383,6 +390,19 @@ mod tests {
             .remove(&egui::ViewportId::ROOT)
             .unwrap_or_default()
         }
+    }
+
+    #[test]
+    fn a_slower_visible_window_reads_the_processes_less_often() {
+        let ctx = egui::Context::default();
+        assert_eq!(reading_interval(&ctx, 0), None);
+        let prefs = Preferences {
+            active_seconds: 3,
+            ..Preferences::default()
+        };
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("experience-preferences"), prefs));
+        assert_eq!(out_of_sight(&ctx, 0), None);
+        assert_eq!(reading_interval(&ctx, 0), Some(Duration::from_secs(3)));
     }
 
     #[test]

@@ -154,6 +154,9 @@ const LOCAL_DISK_TRACE_IDLE: Duration = Duration::from_secs(30);
 /// sessions it runs are stopped rather than left to the next sweep.
 const WORKER_EXIT_WAIT: Duration = Duration::from_secs(3);
 const RECONNECT: Duration = Duration::from_secs(5);
+/// After the user changed something, the processes are read every second for
+/// this long, so that a slower window shows the outcome soon.
+const FOLLOW_CHANGE: Duration = Duration::from_secs(5);
 pub const HISTORY_LEN: usize = 300;
 /// Seconds of CPU and memory kept for every running process.
 pub const PROCESS_HISTORY_LEN: usize = 120;
@@ -847,6 +850,7 @@ impl Backend {
             controls: None,
             sampler_paused: false,
             full_at: None,
+            follow_until: None,
             light: false,
             facts: crate::device_facts::Collector::default(),
             program_marks: Default::default(),
@@ -967,6 +971,8 @@ struct Worker {
     /// When every process was last read, and whether the ticks since then
     /// read only the system's load (see [`Worker::light_tick`]).
     full_at: Option<Instant>,
+    /// Until when every tick is full because the user changed something.
+    follow_until: Option<Instant>,
     light: bool,
     /// Reads the device facts of the Performance pages.
     facts: crate::device_facts::Collector,
@@ -1039,6 +1045,19 @@ pub(crate) fn show_soon(ctx: &egui::Context) {
     ctx.request_repaint_after(Duration::from_millis(1));
 }
 
+/// Whether the process list is likely to look different after `cmd`.
+fn changes_processes(cmd: &UiCommand) -> bool {
+    matches!(
+        cmd,
+        UiCommand::Control { .. }
+            | UiCommand::Service { .. }
+            | UiCommand::SaveConfig { .. }
+            | UiCommand::Session { .. }
+            | UiCommand::Run { .. }
+            | UiCommand::RestartExplorer
+    )
+}
+
 impl Worker {
     fn data(&self) -> MutexGuard<'_, Data> {
         self.data.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1064,7 +1083,11 @@ impl Worker {
                     continue;
                 }
                 Ok(cmd) => {
+                    let changes = changes_processes(&cmd);
                     self.handle(cmd);
+                    if changes {
+                        self.follow_until = Some(Instant::now() + FOLLOW_CHANGE);
+                    }
                     self.ctx.request_repaint();
                     continue;
                 }
@@ -1073,7 +1096,11 @@ impl Worker {
             }
             next_tick = Instant::now() + TICK;
             self.stop_idle_disk_trace();
+            let was_light = self.light;
             self.tick();
+            // The processes were read again: shown now, not at the end of an
+            // interval that began at another moment.
+            let read_again = was_light && !self.light;
             if self.watch_cpu() && std::mem::take(&mut self.light) {
                 // The alert names the busiest programs of this moment.
                 self.full_at = None;
@@ -1084,24 +1111,37 @@ impl Worker {
                 crate::experience::cadence(&self.ctx, self.window.load(Ordering::Relaxed));
             let seconds = crate::numeric_tray::background_interval(&self.ctx)
                 .map_or(seconds, |numbers| numbers.min(seconds));
-            if last_periodic_repaint.elapsed() >= Duration::from_secs(seconds) {
+            if read_again
+                || self.following(Instant::now())
+                || last_periodic_repaint.elapsed() >= Duration::from_secs(seconds)
+            {
                 show_soon(&self.ctx);
                 last_periodic_repaint = Instant::now();
             }
         }
     }
 
+    /// Whether the user changed something a moment ago.
+    fn following(&self, now: Instant) -> bool {
+        self.follow_until.is_some_and(|until| now < until)
+    }
+
     /// Whether every process is read now, or only the system's load because
-    /// nothing on the screen shows processes.
-    fn full_due(&self, now: Instant, out_of_sight: Option<Duration>) -> bool {
-        let (Some(rest), Some(at)) = (out_of_sight, self.full_at) else {
+    /// nothing on the screen shows processes or the user chose a slower
+    /// refresh. `interval` is that of the full reads, if not every tick.
+    fn full_due(&self, now: Instant, interval: Option<Duration>) -> bool {
+        let (Some(rest), Some(at)) = (interval, self.full_at) else {
             return true;
         };
+        if self.following(now) {
+            return true;
+        }
         // Half a tick early rather than half a tick late.
         now.saturating_duration_since(at) + TICK / 2 >= rest || !self.data().exit_watches.is_empty()
     }
 
-    /// A tick while the main window is minimized or in the tray: the tray,
+    /// A tick between two full reads, mostly while the main window is
+    /// minimized or in the tray: the tray,
     /// the desktop monitor, the CPU alert and the graphs get the system's
     /// load, notifications their events, and the processes stay as last
     /// read. False when a full tick is needed after all.
@@ -1146,9 +1186,9 @@ impl Worker {
     }
 
     fn tick(&mut self) {
-        let out_of_sight =
-            crate::experience::out_of_sight(&self.ctx, self.window.load(Ordering::Relaxed));
-        self.light = !self.full_due(Instant::now(), out_of_sight) && self.light_tick();
+        let interval =
+            crate::experience::reading_interval(&self.ctx, self.window.load(Ordering::Relaxed));
+        self.light = !self.full_due(Instant::now(), interval) && self.light_tick();
         if self.light {
             return;
         }
@@ -3657,6 +3697,9 @@ mod tests {
         assert!(!w.full_due(at(1), rest));
         assert!(!w.full_due(at(4), rest));
         assert!(w.full_due(at(5), rest));
+        w.follow_until = Some(at(3));
+        assert!(w.full_due(at(1), rest), "the user just changed something");
+        assert!(!w.full_due(at(3), rest));
         assert!(!w.light_tick(), "without the service every tick is full");
         let watched = ProcessRef {
             pid: 1,
@@ -3754,6 +3797,7 @@ mod tests {
             controls: None,
             sampler_paused: false,
             full_at: None,
+            follow_until: None,
             light: false,
             facts: crate::device_facts::Collector::default(),
             program_marks: Default::default(),
