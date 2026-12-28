@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.46.9] - 2026-12-28
+
+[Release scope and validation](docs/0.46.9-review.md)
+
 ### Fixed
 
 - **"Visible window refresh" now also lowers the load of the service**: the
