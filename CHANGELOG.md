@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.46.10] - 2026-12-29
+
+[Release scope and validation](docs/0.46.10-review.md)
+
 ### Changed
 
 - **New colours and rounder corners** in the light and dark themes: a cooler
@@ -21,6 +25,8 @@ All notable changes to this project are documented here. The format follows
   drawing 15 times a second while you worked elsewhere. Now it moves only in
   the window in use, like everything else that moves, and otherwise shows each
   new reading once.
+- **The free memory beside "System Toolkit" is translated** on the Overview,
+  and shows the total too.
 
 ## [0.46.9] - 2026-12-28
 

@@ -1413,7 +1413,15 @@ pub fn overview(
     let avail_mem = data
         .snapshot
         .as_ref()
-        .map(|s| format!("{} free", format_bytes(s.system.memory_available as f64)))
+        .map(|s| {
+            crate::i18n::format(
+                "{0} free of {1}",
+                &[
+                    format_bytes(s.system.memory_available as f64),
+                    format_bytes(s.system.memory_total as f64),
+                ],
+            )
+        })
         .unwrap_or_default();
     let tk_parts: Vec<(&str, Color32)> = if avail_mem.is_empty() {
         Vec::new()
