@@ -853,7 +853,20 @@ pub struct Adapter {
     pub luid_value: u64,
 }
 
+/// Every hardware GPU: those DXGI lists, in its order (Task Manager's), then
+/// those that only compute, such as an NVIDIA A2 in the MCDM driver mode.
 pub fn adapters() -> Result<Vec<Adapter>> {
+    let mut all = graphics_adapters()?;
+    // Without DXCore (before Windows 10 2004) there are only the others.
+    for adapter in compute::adapters().unwrap_or_default() {
+        if all.iter().all(|a| a.luid != adapter.luid) {
+            all.push(adapter);
+        }
+    }
+    Ok(all)
+}
+
+fn graphics_adapters() -> Result<Vec<Adapter>> {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
     };
@@ -877,12 +890,8 @@ pub fn adapters() -> Result<Vec<Adapter>> {
             .iter()
             .position(|c| *c == 0)
             .unwrap_or(desc.Description.len());
-        let luid = format!(
-            "{:08x}_{:08x}",
-            desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
-        );
         result.push(Adapter {
-            luid,
+            luid: luid_text(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
             luid_value: (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
                 | u64::from(desc.AdapterLuid.LowPart),
             name: String::from_utf16_lossy(&desc.Description[..end]),
@@ -893,4 +902,175 @@ pub fn adapters() -> Result<Vec<Adapter>> {
         });
     }
     Ok(result)
+}
+
+/// GPUs through DXCore, which also lists those without a graphics driver.
+mod compute {
+    use super::{Adapter, luid_text};
+    use crate::Result;
+    use windows::Win32::Foundation::{E_NOINTERFACE, LUID};
+    use windows::Win32::Graphics::DXCore::{
+        DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE, DXCoreAdapterProperty, DXCoreHardwareID,
+        DedicatedAdapterMemory, DriverDescription, HardwareID, IDXCoreAdapter,
+        IDXCoreAdapterFactory, IDXCoreAdapterList, InstanceLuid, IsHardware, SharedSystemMemory,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::core::{GUID, HRESULT, Interface, s, w};
+
+    /// `DXCORE_HARDWARE_TYPE_ATTRIBUTE_GPU`, known since Windows 11 24H2.
+    const TYPE_GPU: GUID = GUID::from_u128(0xb69eb219_3ded_4464_979f_a00bd4687006);
+    const NVIDIA: u32 = 0x10de;
+
+    type CreateFactory =
+        unsafe extern "system" fn(*const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+
+    /// Whether a compute adapter is a GPU: neural processors are listed too.
+    /// Before 24H2 Windows does not tell; NVIDIA makes none of those.
+    pub(super) fn is_gpu(typed_gpu: bool, vendor: u32) -> bool {
+        typed_gpu || vendor == NVIDIA
+    }
+
+    /// Loaded only when asked for: Windows 10 1809 has no dxcore.dll, and an
+    /// import would keep the program from starting there.
+    fn create_factory() -> Option<CreateFactory> {
+        static CREATE: std::sync::OnceLock<Option<CreateFactory>> = std::sync::OnceLock::new();
+        *CREATE.get_or_init(|| {
+            // SAFETY: a system DLL, searched only in System32 and never freed,
+            // so its function stays valid. The signature is the documented one.
+            unsafe {
+                let dll =
+                    LoadLibraryExW(w!("dxcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+                let f = GetProcAddress(dll, s!("DXCoreCreateAdapterFactory"))?;
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    CreateFactory,
+                >(f))
+            }
+        })
+    }
+
+    pub(super) fn adapters() -> Result<Vec<Adapter>> {
+        let create = create_factory().ok_or_else(|| windows::core::Error::from(E_NOINTERFACE))?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: on success `raw` holds one reference to the asked interface,
+        // which the wrapper takes over.
+        let factory = unsafe {
+            create(&IDXCoreAdapterFactory::IID, &mut raw).ok()?;
+            if raw.is_null() {
+                return Err(windows::core::Error::from(E_NOINTERFACE).into());
+            }
+            IDXCoreAdapterFactory::from_raw(raw)
+        };
+        // SAFETY: the interfaces are live and own their references.
+        let list: IDXCoreAdapterList =
+            unsafe { factory.CreateAdapterList(&[DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE])? };
+        // SAFETY: as above.
+        let count = unsafe { list.GetAdapterCount() };
+        // An adapter that is being removed must not hide the others.
+        Ok((0..count.min(32))
+            // SAFETY: as above; the index is below the count.
+            .filter_map(|i| unsafe { list.GetAdapter::<IDXCoreAdapter>(i) }.ok())
+            .filter_map(|a| describe(&a))
+            .collect())
+    }
+
+    /// `None` for software, for what is no GPU and when Windows does not tell.
+    fn describe(adapter: &IDXCoreAdapter) -> Option<Adapter> {
+        let hardware = u8::from_ne_bytes(property(adapter, IsHardware)?) != 0;
+        let id: [u8; size_of::<DXCoreHardwareID>()] = property(adapter, HardwareID)?;
+        let id_part = |at: usize| Some(u32::from_ne_bytes(id.get(at..at + 4)?.try_into().ok()?));
+        let (vendor_id, device_id) = (id_part(0)?, id_part(4)?);
+        // SAFETY: the interface is live and the GUID outlives the call.
+        let typed_gpu = unsafe { adapter.IsAttributeSupported(&TYPE_GPU) };
+        if !hardware || !is_gpu(typed_gpu, vendor_id) {
+            return None;
+        }
+        // A LUID is its low half, then its high half.
+        let luid: [u8; size_of::<LUID>()] = property(adapter, InstanceLuid)?;
+        let luid_value = u64::from_le_bytes(luid);
+        let memory = |p| property(adapter, p).map_or(0, u64::from_le_bytes);
+        Some(Adapter {
+            luid: luid_text((luid_value >> 32) as u32, luid_value as u32),
+            luid_value,
+            name: name(adapter)?,
+            dedicated_bytes: memory(DedicatedAdapterMemory),
+            shared_bytes: memory(SharedSystemMemory),
+            vendor_id,
+            device_id,
+        })
+    }
+
+    /// A property of exactly `N` bytes.
+    fn property<const N: usize>(
+        adapter: &IDXCoreAdapter,
+        property: DXCoreAdapterProperty,
+    ) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        // SAFETY: the buffer is as long as said, and any bytes are valid.
+        unsafe {
+            (adapter.GetPropertySize(property).ok()? == N).then_some(())?;
+            adapter
+                .GetProperty(property, N, bytes.as_mut_ptr().cast())
+                .ok()?;
+        }
+        Some(bytes)
+    }
+
+    /// The driver's name for it, UTF-8 up to a zero.
+    fn name(adapter: &IDXCoreAdapter) -> Option<String> {
+        // SAFETY: the interface is live.
+        let size = unsafe { adapter.GetPropertySize(DriverDescription) }.ok()?;
+        let mut bytes = vec![0u8; size.min(4096)];
+        // SAFETY: the buffer is as long as said, and any bytes are valid.
+        unsafe {
+            adapter
+                .GetProperty(DriverDescription, bytes.len(), bytes.as_mut_ptr().cast())
+                .ok()?;
+        }
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_neural_processor_is_no_gpu() {
+            assert!(is_gpu(true, 0x8086));
+            assert!(is_gpu(false, NVIDIA));
+            assert!(!is_gpu(false, 0x8086));
+        }
+
+        /// GPUs both interfaces list must be the same ones, or a GPU would
+        /// be shown twice.
+        #[test]
+        fn dxcore_and_dxgi_agree_on_the_gpus_both_list() {
+            let (Ok(compute), Ok(graphics)) = (adapters(), super::super::graphics_adapters())
+            else {
+                return; // No DXCore or no GPU here.
+            };
+            for c in &compute {
+                if let Some(g) = graphics.iter().find(|g| g.luid == c.luid) {
+                    assert_eq!(
+                        (g.vendor_id, g.device_id, g.luid_value, &g.name),
+                        (c.vendor_id, c.device_id, c.luid_value, &c.name)
+                    );
+                    assert_eq!(g.dedicated_bytes, c.dedicated_bytes);
+                }
+            }
+            let all = super::super::adapters().unwrap();
+            assert!(all.len() >= graphics.len());
+            for (a, g) in all.iter().zip(&graphics) {
+                assert_eq!(a.luid, g.luid, "DXGI's order comes first");
+            }
+            let mut luids: Vec<_> = all.iter().map(|a| &a.luid).collect();
+            luids.sort();
+            luids.dedup();
+            assert_eq!(luids.len(), all.len());
+            println!("compute {compute:#?}\ngraphics {graphics:#?}");
+        }
+    }
 }

@@ -14,6 +14,12 @@ All notable changes to this project are documented here. The format follows
   with a general name such as `index.js` comes with its project's folder. Its
   arguments are never shown there, as they can hold passwords.
 
+### Fixed
+
+- **GPUs that only compute are shown under Performance**, with their load and
+  memory: a second card such as an NVIDIA A2, whose driver runs it without
+  graphics (MCDM), was listed only under Hardware specifications.
+
 ## [0.46.10] - 2026-12-29
 
 [Release scope and validation](docs/0.46.10-review.md)
