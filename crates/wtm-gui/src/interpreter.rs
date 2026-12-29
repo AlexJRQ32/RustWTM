@@ -62,8 +62,9 @@ const JS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
 enum Kind {
     Python,
     Node,
-    /// Bun and Deno, which also run a project's named tasks.
+    /// Bun and Deno also run a project's named tasks.
     Bun,
+    Deno,
     Java,
     DotNet,
     PowerShell,
@@ -75,7 +76,8 @@ impl Kind {
         Some(match stem(exe).to_lowercase().as_str() {
             "py" | "pyw" => Self::Python,
             "node" => Self::Node,
-            "bun" | "deno" => Self::Bun,
+            "bun" => Self::Bun,
+            "deno" => Self::Deno,
             "java" | "javaw" => Self::Java,
             "dotnet" => Self::DotNet,
             "powershell" | "pwsh" => Self::PowerShell,
@@ -96,7 +98,7 @@ impl Kind {
         match self {
             // Installed Python programs start through a small .exe.
             Self::Python => &["py", "pyw", "pyc", "pyz", "exe"],
-            Self::Node | Self::Bun => JS,
+            Self::Node | Self::Bun | Self::Deno => JS,
             Self::Java => &["jar", "java"],
             Self::DotNet => &["dll"],
             Self::PowerShell => &["ps1"],
@@ -104,24 +106,104 @@ impl Kind {
         }
     }
 
-    /// Whether the option `arg` takes the next argument as its value.
+    /// Whether the option `arg` takes the next argument as its value. An
+    /// option that only takes one after `=` must not be here: its script would
+    /// be skipped and the script's first argument shown.
     fn takes_value(self, arg: &str) -> bool {
         match self {
             Self::Python => arg == "--check-hash-based-pycs",
-            Self::Node | Self::Bun => matches!(
+            Self::Node => matches!(
                 arg,
                 "-r" | "--require"
                     | "--import"
-                    | "--preload"
                     | "--loader"
                     | "--experimental-loader"
                     | "-C"
                     | "--conditions"
-                    | "-c"
-                    | "--config"
-                    | "--import-map"
+                    | "--env-file"
+                    | "--env-file-if-exists"
+                    | "--title"
+                    | "--input-type"
+                    | "--inspect-port"
+                    | "--debug-port"
+                    | "--watch-path"
+                    | "--icu-data-dir"
+                    | "--openssl-config"
+                    | "--diagnostic-dir"
+                    | "--redirect-warnings"
+                    | "--disable-warning"
+                    | "--unhandled-rejections"
+                    | "--dns-result-order"
+                    | "--max-http-header-size"
+                    | "--report-dir"
+                    | "--report-directory"
+                    | "--report-filename"
+                    | "--report-signal"
+                    | "--cpu-prof-dir"
+                    | "--cpu-prof-name"
+                    | "--cpu-prof-interval"
+                    | "--heap-prof-dir"
+                    | "--heap-prof-name"
+                    | "--heap-prof-interval"
+                    | "--heapsnapshot-signal"
+                    | "--heapsnapshot-near-heap-limit"
+                    | "--localstorage-file"
+                    | "--secure-heap"
+                    | "--secure-heap-min"
+                    | "--tls-cipher-list"
+                    | "--tls-keylog"
+                    | "--trace-event-categories"
+                    | "--trace-event-file-pattern"
+                    | "--test-concurrency"
+                    | "--test-name-pattern"
+                    | "--test-skip-pattern"
+                    | "--test-reporter"
+                    | "--test-reporter-destination"
+                    | "--test-shard"
+                    | "--test-timeout"
+                    | "--allow-fs-read"
+                    | "--allow-fs-write"
+            ),
+            Self::Bun => matches!(
+                arg,
+                "-r" | "--preload"
+                    | "--require"
+                    | "--import"
                     | "--cwd"
                     | "--env-file"
+                    | "--conditions"
+                    | "--title"
+                    | "--port"
+                    | "-d"
+                    | "--define"
+                    | "-l"
+                    | "--loader"
+                    | "--tsconfig-override"
+                    | "--main-fields"
+                    | "--extension-order"
+                    | "--install"
+                    | "-F"
+                    | "--filter"
+                    | "--shell"
+                    | "--max-http-header-size"
+                    | "--dns-result-order"
+                    | "--unhandled-rejections"
+                    | "--console-depth"
+            ),
+            Self::Deno => matches!(
+                arg,
+                "-c" | "--config"
+                    | "--import-map"
+                    | "--lock"
+                    | "--preload"
+                    | "--import"
+                    | "--conditions"
+                    | "--location"
+                    | "--seed"
+                    | "--cert"
+                    | "--ext"
+                    | "-L"
+                    | "--log-level"
             ),
             // The launcher's own list: `IsWhiteSpaceOption` in the JDK's java.c.
             Self::Java => matches!(
@@ -173,7 +255,9 @@ pub fn running(exe: &str, command_line: &str) -> Option<String> {
         Kind::Python => python(args),
         Kind::PowerShell => powershell(args),
         Kind::Java => java(args),
-        Kind::Node | Kind::Bun | Kind::DotNet | Kind::ScriptHost => first_script(kind, args),
+        Kind::Node | Kind::Bun | Kind::Deno | Kind::DotNet | Kind::ScriptHost => {
+            first_script(kind, args)
+        }
     }
 }
 
@@ -241,7 +325,9 @@ fn java(args: &[String]) -> Option<String> {
             return identifier(module).and_then(label);
         } else if Kind::Java.takes_value(arg) {
             args.next();
-        } else if !arg.starts_with(['-', '@']) {
+        } else if arg.starts_with('@') {
+            return None; // A file of options, which may name the class too.
+        } else if !arg.starts_with('-') {
             // A source file, or the main class with its package.
             return script(Kind::Java, arg)
                 .or_else(|| from_path(&identifier(arg)?.replace('.', "/"), false));
@@ -264,11 +350,16 @@ fn powershell(args: &[String]) -> Option<String> {
         let starts = |name: &str| !option.is_empty() && name.starts_with(&option);
         if starts("file") {
             return script(Kind::PowerShell, args.next()?);
-        } else if starts("command") || starts("encodedcommand") || option == "ec" {
+        } else if starts("commandwithargs")
+            || starts("encodedcommand")
+            || matches!(option.as_str(), "ec" | "cwa")
+        {
             return None;
         } else if [
+            "configurationfile",
             "configurationname",
             "custompipename",
+            "encodedarguments",
             "executionpolicy",
             "inputformat",
             "outputformat",
@@ -291,7 +382,7 @@ fn powershell(args: &[String]) -> Option<String> {
 /// The first argument that is no option, if it is a script.
 fn first_script(kind: Kind, args: &[String]) -> Option<String> {
     let mut args = args.iter().peekable();
-    if kind == Kind::Bun
+    if matches!(kind, Kind::Bun | Kind::Deno)
         && let Some(verb) = args.next_if(|a| matches!(a.as_str(), "run" | "x" | "task"))
     {
         let next = args.peek()?;
@@ -309,7 +400,7 @@ fn first_script(kind: Kind, args: &[String]) -> Option<String> {
     while let Some(arg) = args.next() {
         if kind.takes_value(arg) {
             args.next();
-        } else if matches!(kind, Kind::Node | Kind::Bun) && is_inline_code(arg) {
+        } else if matches!(kind, Kind::Node | Kind::Bun | Kind::Deno) && is_inline_code(arg) {
             return None;
         } else if !(arg.starts_with('-') || kind == Kind::ScriptHost && arg.starts_with("//")) {
             return script(kind, arg);
@@ -320,11 +411,16 @@ fn first_script(kind: Kind, args: &[String]) -> Option<String> {
 
 /// Node's and Bun's options whose value is code: `-e`, `-p`, `-pe` ...
 fn is_inline_code(arg: &str) -> bool {
-    matches!(arg, "-e" | "-p" | "-pe" | "-ep" | "--eval" | "--print")
+    let option = arg.split('=').next().unwrap_or(arg);
+    matches!(option, "-e" | "-p" | "-pe" | "-ep" | "--eval" | "--print")
 }
 
 /// The label of `path` if it is a file that `kind` runs.
 fn script(kind: Kind, path: &str) -> Option<String> {
+    // What follows an address's path can be a token with a slash in it.
+    if path.contains("://") && path.contains(['?', '#']) {
+        return None;
+    }
     let extension = extension(path)?;
     kind.scripts()
         .iter()
@@ -603,6 +699,14 @@ mod tests {
             ("node.exe", "--token secret app.js"),
             ("deno.exe", "run https://x.org/x.ts?token=secret"),
             ("deno.exe", "eval secret.js"),
+            ("deno.exe", "run https://x.org/?token=ab/secret.ts"),
+            ("deno.exe", "run https://x.org/x.ts#ab/secret.ts"),
+            ("node.exe", "--eval=code secret.js"),
+            ("node.exe", "--print=code secret.js"),
+            ("java.exe", "@args.txt secretword"),
+            ("java.exe", "-cp a.jar @args.txt secretword"),
+            ("pwsh.exe", "-CommandWithArgs secret.ps1"),
+            ("pwsh.exe", "-cwa secret.ps1"),
             ("java.exe", "-jar"),
             ("java.exe", "pass:secret"),
             ("dotnet.exe", "run --password secret"),
@@ -624,6 +728,23 @@ mod tests {
         }
         let from_address = running("deno.exe", "deno run https://secret@x.org/main.ts");
         assert_eq!(from_address.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn an_options_value_is_not_taken_for_the_script() {
+        for (exe, arguments, expected) in [
+            ("node.exe", "--title secret.js tool.js", "tool"),
+            ("node.exe", "--title=secret.js tool.js", "tool"),
+            ("bun.exe", "--title secret.js tool.js", "tool"),
+            // These take no value here, so the script comes right after them.
+            ("node.exe", "-c tool.js secret.js", "tool"),
+            ("deno.exe", "run -r tool.ts secret.ts", "tool"),
+            ("deno.exe", "run --env-file tool.ts secret.ts", "tool"),
+            ("deno.exe", "run -c deno.json tool.ts secret.ts", "tool"),
+            ("deno.exe", "run --lock secret.ts tool.ts", "tool"),
+        ] {
+            check(exe, arguments, Some(expected));
+        }
     }
 
     #[test]
