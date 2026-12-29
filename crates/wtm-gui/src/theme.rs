@@ -1318,14 +1318,103 @@ pub fn table_panel<R>(ui: &mut Ui, id: &str, min_width: f32, add: impl FnOnce(&m
         if let Some(x) = take_sideways_scroll(ui, &key) {
             area = area.horizontal_scroll_offset(x);
         }
-        let out = area.show(ui, |ui| {
-            ui.spacing_mut().scroll = scroll;
-            ui.set_min_width(min_width);
-            add(ui)
-        });
-        more_right(ui, &key, &out, card_fill(ui), &[]);
+        // A floating chevron can obscure a value or steal a row click.
+        // Reserve space outside the viewport only for tables known to overflow.
+        let width = ui.available_width();
+        let rail = width >= 200.0 && min_width > width + 1.0;
+        let out = ui
+            .scope(|ui| {
+                if rail {
+                    ui.set_width(width - 32.0);
+                }
+                area.show(ui, |ui| {
+                    ui.spacing_mut().scroll = scroll;
+                    ui.set_min_width(min_width);
+                    add(ui)
+                })
+            })
+            .inner;
+        if rail {
+            let view = content_view(&out);
+            side_fades(ui, &out, view, card_fill(ui));
+            column_buttons(ui, &key, &out, view);
+        } else {
+            more_right(ui, &key, &out, card_fill(ui), &[]);
+        }
         out.inner
     })
+}
+
+/// Keep both directions in fixed positions. Very short viewports only
+/// have space for one button, which returns left at the last column.
+fn column_buttons<R>(ui: &Ui, key: &str, out: &egui::scroll_area::ScrollAreaOutput<R>, view: Rect) {
+    let offset = out.state.clamped_offset().x;
+    let max = (out.content_size.x - view.width()).max(0.0);
+    let visible = view.intersect(ui.clip_rect());
+    if visible.height() < 24.0 {
+        return;
+    }
+    let x = view.right() + 18.0;
+    let both = visible.height() >= 52.0;
+    for (forward, label, y) in [
+        (true, crate::i18n::tr("More columns"), -14.0),
+        (false, crate::i18n::tr("Back"), 14.0),
+    ] {
+        let enabled = if forward {
+            offset < max - 1.0
+        } else {
+            offset > 1.0
+        };
+        if !both && (!enabled || (!forward && offset < max - 1.0)) {
+            continue;
+        }
+        let center = egui::pos2(x, visible.center().y + if both { y } else { 0.0 });
+        let rect = Rect::from_center_size(center, Vec2::splat(24.0));
+        let response = ui.interact(
+            rect,
+            sideways_key(key).with(forward),
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        let color = if enabled {
+            accent_text(ui)
+        } else {
+            ui.visuals().weak_text_color().gamma_multiply(0.45)
+        };
+        let dir = if forward { 1.0 } else { -1.0 };
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            CONTROL_RADIUS,
+            color.gamma_multiply(if response.hovered() || response.has_focus() {
+                0.25
+            } else {
+                0.10
+            }),
+        );
+        painter.add(Shape::line(
+            vec![
+                center + egui::vec2(-2.0 * dir, -4.0),
+                center + egui::vec2(2.0 * dir, 0.0),
+                center + egui::vec2(-2.0 * dir, 4.0),
+            ],
+            Stroke::new(1.7, color),
+        ));
+        if enabled
+            && response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(label)
+                .clicked()
+        {
+            let target = (offset + dir * view.width() * 0.85).clamp(0.0, max);
+            ui.data_mut(|d| d.insert_temp(sideways_key(key), target));
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 /// Which sides of a sideways scroll area have columns beyond them: the
@@ -1406,6 +1495,12 @@ pub fn search_bar(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, widt
             egui::TextEdit::singleline(text)
                 .id(id)
                 .hint_text(hint)
+                .margin(Margin {
+                    left: 7,
+                    right: 26,
+                    top: 4,
+                    bottom: 4,
+                })
                 .desired_width(width),
         )
         .on_hover_text("Ctrl+F");
@@ -1414,13 +1509,20 @@ pub fn search_bar(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, widt
     if (field.has_focus() || field.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         text.clear();
     }
+    // Keep filters stationary as the query becomes non-empty.
+    let clear = Rect::from_center_size(
+        field.rect.right_center() - egui::vec2(13.0, 0.0),
+        Vec2::splat(22.0),
+    );
     if !text.is_empty()
+        && field.rect.width() >= 40.0
         && ui
-            .small_button("✖")
+            .place(clear, egui::Button::new("✖").small().frame(false))
             .on_hover_text(crate::i18n::tr("Clear search"))
             .clicked()
     {
         text.clear();
+        field.request_focus();
     }
 }
 
@@ -2833,6 +2935,57 @@ mod tests {
         ];
         assert_eq!(columns_beyond(400.0, &columns), ["Threads", "Handles"]);
         assert!(columns_beyond(600.0, &columns).is_empty());
+    }
+
+    #[test]
+    fn clearing_a_query_keeps_the_filter_in_place_and_refocuses_search() {
+        use egui_kittest::kittest::Queryable;
+        let id = egui::Id::unique("stable-query");
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size([360.0, 160.0])
+            .build_ui_state(
+                move |ui, text: &mut String| {
+                    ui.horizontal_wrapped(|ui| {
+                        search_bar(ui, id, text, "Name", 190.0);
+                        ui.label("Filter");
+                    });
+                },
+                String::new(),
+            );
+        h.run();
+        let initial = h.get_by_label("Filter").rect();
+        *h.state_mut() = "example".into();
+        h.run();
+        assert_eq!(initial, h.get_by_label("Filter").rect());
+        h.get_by_label("✖").click();
+        h.run();
+        assert!(h.state().is_empty());
+        assert!(h.ctx.memory(|m| m.has_focus(id)));
+    }
+
+    #[test]
+    fn compact_table_controls_stay_outside_rows_and_scroll_both_ways() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([420.0, 240.0])
+            .build_ui(|ui| {
+                table_panel(ui, "test", 640.0, |ui| {
+                    ui.label("first");
+                    ui.add_space(60.0);
+                    ui.label("last");
+                });
+            });
+        h.run();
+        let start = h.get_by_label("first").rect().left();
+        let next = h.get_by_label("More columns");
+        assert!(next.rect().right() <= 420.0);
+        next.click();
+        h.run();
+        assert!(h.get_by_label("first").rect().left() < start - 100.0);
+        h.get_by_label("Back").click();
+        h.run();
+        assert!((h.get_by_label("first").rect().left() - start).abs() < 1.0);
     }
 
     #[test]

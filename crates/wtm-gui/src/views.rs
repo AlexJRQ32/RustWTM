@@ -14,6 +14,16 @@ use crate::context_actions::{action, copy, menu};
 use crate::sort::{Sort, header, num, text};
 use crate::theme::{bad, good, right, warn};
 
+/// Keep the user's resized desktop columns separate from the compact layout.
+/// Both layouts leave room for translated headings and their sort arrows.
+fn table_widths<const N: usize>(ui: &Ui, columns: [(&str, f32, f32); N]) -> (bool, [f32; N]) {
+    let compact = ui.available_width() < 960.0;
+    let widths = columns.map(|(label, desktop, narrow)| {
+        crate::sort::width(ui, label, if compact { narrow } else { desktop })
+    });
+    (compact, widths)
+}
+
 /// Returns a session to disconnect or sign out once confirmed: (id, user, op).
 pub fn users(ui: &mut Ui, data: &Data) -> Option<(u32, String, crate::backend::SessionOp)> {
     use crate::backend::SessionOp;
@@ -68,22 +78,39 @@ pub fn users(ui: &mut Ui, data: &Data) -> Option<(u32, String, crate::backend::S
     let row_height = ui.spacing().interact_size.y;
     // Rows answer right-clicks anywhere, text included.
     ui.style_mut().interaction.selectable_labels = false;
-    crate::theme::table_panel(ui, "users", 1100.0, |ui| {
+    let (compact, widths) = table_widths(
+        ui,
+        [
+            ("User", 200.0, 130.0),
+            ("Session", 72.0, 76.0),
+            ("Station", 120.0, 82.0),
+            ("State", 108.0, 90.0),
+            ("Processes", 104.0, 96.0),
+            ("CPU", 90.0, 72.0),
+            ("Memory", 120.0, 94.0),
+        ],
+    );
+    let min_width = widths.iter().sum::<f32>() + 264.0;
+    crate::theme::table_panel(ui, "users", min_width, |ui| {
         crate::theme::table(ui)
-            .id_salt("user_sessions")
+            .id_salt(if compact {
+                "user_sessions_compact"
+            } else {
+                "user_sessions"
+            })
             .sense(egui::Sense::click())
             .striped(true)
             .resizable(true)
             .auto_shrink([false, true])
             .min_scrolled_height(0.0)
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(200.0).clip(true))
-            .column(Column::initial(72.0))
-            .column(Column::initial(120.0).clip(true))
-            .column(Column::initial(108.0).clip(true))
-            .column(Column::initial(104.0))
-            .column(Column::initial(90.0))
-            .column(Column::initial(120.0))
+            .column(Column::initial(widths[0]).clip(true))
+            .column(Column::initial(widths[1]))
+            .column(Column::initial(widths[2]).clip(true))
+            .column(Column::initial(widths[3]).clip(true))
+            .column(Column::initial(widths[4]))
+            .column(Column::initial(widths[5]))
+            .column(Column::initial(widths[6]))
             .column(Column::remainder().at_least(264.0))
             .header(row_height, |mut row| {
                 for (col, (label, numeric)) in [
@@ -491,21 +518,21 @@ pub fn network(
     let row_height = ui.spacing().interact_size.y;
     ui.style_mut().interaction.selectable_labels = false;
     // Every header fits at first; narrow windows scroll sideways.
-    let widths: Vec<f32> = [
-        ("Process", 200.0),
-        ("PID", 64.0),
-        ("Proto", 50.0),
-        ("Local", 200.0),
-        ("Remote", 200.0),
-        ("State", 110.0),
-    ]
-    .iter()
-    .map(|(label, width)| crate::sort::width(ui, label, *width))
-    .collect();
+    let (compact, widths) = table_widths(
+        ui,
+        [
+            ("Process", 200.0, 116.0),
+            ("PID", 64.0, 64.0),
+            ("Proto", 50.0, 58.0),
+            ("Local", 200.0, 144.0),
+            ("Remote", 200.0, 144.0),
+            ("State", 110.0, 100.0),
+        ],
+    );
     let min_width = widths.iter().sum::<f32>() + 80.0;
     crate::theme::table_panel(ui, "network", min_width, |ui| {
         crate::theme::table(ui)
-        .id_salt("network_table")
+        .id_salt(if compact { "network_table_compact" } else { "network_table" })
         .sense(egui::Sense::click())
         .striped(true)
         .resizable(true)
@@ -560,10 +587,10 @@ pub fn network(
                     crate::theme::pill(ui, col, &proto);
                 }));
                 row.col(|ui| crate::theme::table_cell(ui, |ui| {
-                    ui.label(egui::RichText::new(c.local.to_string()).monospace().size(11.5));
+                    ui.add(egui::Label::new(egui::RichText::new(c.local.to_string()).monospace().size(11.5)).truncate());
                 }));
                 row.col(|ui| crate::theme::table_cell(ui, |ui| {
-                    ui.label(egui::RichText::new(remote.as_str()).monospace().size(11.5));
+                    ui.add(egui::Label::new(egui::RichText::new(remote.as_str()).monospace().size(11.5)).truncate());
                 }));
                 row.col(|ui| crate::theme::table_cell(ui, |ui| {
                     if let Some(st) = c.state {
@@ -773,21 +800,25 @@ pub fn services(
     let row_height = ui.spacing().interact_size.y;
     ui.style_mut().interaction.selectable_labels = false;
     // Every header fits at first; narrow windows scroll sideways.
-    let widths: Vec<f32> = [
-        ("Name", 180.0),
-        ("Description", 300.0),
-        ("PID", 64.0),
-        ("Status", 100.0),
-        ("Startup", 90.0),
-        ("Group", 150.0),
-    ]
-    .iter()
-    .map(|(label, width)| crate::sort::width(ui, label, *width))
-    .collect();
+    let (compact, widths) = table_widths(
+        ui,
+        [
+            ("Name", 180.0, 156.0),
+            ("Description", 300.0, 200.0),
+            ("PID", 64.0, 64.0),
+            ("Status", 100.0, 94.0),
+            ("Startup", 90.0, 104.0),
+            ("Group", 150.0, 132.0),
+        ],
+    );
     let min_width = widths.iter().sum::<f32>() + 120.0;
     crate::theme::table_panel(ui, "services", min_width, |ui| {
         crate::theme::table(ui)
-            .id_salt("services_table")
+            .id_salt(if compact {
+                "services_table_compact"
+            } else {
+                "services_table"
+            })
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click())
@@ -829,7 +860,7 @@ pub fn services(
                     });
                     row.col(|ui| {
                         crate::theme::table_cell(ui, |ui| {
-                            ui.label(&s.display_name);
+                            ui.add(egui::Label::new(&s.display_name).truncate());
                         })
                     });
                     row.col(|ui| {
@@ -1484,21 +1515,25 @@ pub fn startup(
     let row_height = ui.spacing().interact_size.y;
     ui.style_mut().interaction.selectable_labels = false;
     // Every header fits at first; narrow windows scroll sideways.
-    let widths: Vec<f32> = [
-        ("Name", 220.0),
-        ("Status", 140.0),
-        ("Scope", 100.0),
-        ("Source", 80.0),
-        ("Publisher", 160.0),
-        ("Startup impact", 120.0),
-    ]
-    .iter()
-    .map(|(label, width)| crate::sort::width(ui, label, *width))
-    .collect();
+    let (compact, widths) = table_widths(
+        ui,
+        [
+            ("Name", 220.0, 112.0),
+            ("Status", 140.0, 116.0),
+            ("Scope", 100.0, 100.0),
+            ("Source", 80.0, 78.0),
+            ("Publisher", 160.0, 88.0),
+            ("Startup impact", 120.0, 110.0),
+        ],
+    );
     let min_width = widths.iter().sum::<f32>() + 200.0;
     crate::theme::table_panel(ui, "startup", min_width, |ui| {
         crate::theme::table(ui)
-            .id_salt("startup_table")
+            .id_salt(if compact {
+                "startup_table_compact"
+            } else {
+                "startup_table"
+            })
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click())
@@ -1668,6 +1703,43 @@ pub fn startup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_columns_keep_key_headers_clear_of_scroll_controls() {
+        use egui_kittest::kittest::Queryable;
+        let data = crate::ui_tests::data();
+        for label in ["Memory", "State", "Startup", "Startup impact"] {
+            let mut h = egui_kittest::Harness::builder()
+                .allow_missing_glyphs()
+                .with_size([756.0, 500.0])
+                .with_context_setup(|ctx| {
+                    crate::theme::install_fonts(ctx);
+                    crate::theme::apply(ctx);
+                })
+                .build_ui(|ui| match label {
+                    "Memory" => {
+                        users(ui, &data);
+                    }
+                    "State" => {
+                        network(ui, &data, &mut String::new(), None);
+                    }
+                    "Startup" => {
+                        services(ui, &data, &mut String::new(), &mut None);
+                    }
+                    _ => {
+                        startup(ui, &data, &mut None, &mut String::new());
+                    }
+                });
+            h.run();
+            let header = h.get_by_label(label).rect();
+            // A table that fits has neither a fade nor navigation buttons.
+            let right = h.query_by_label("More columns").map_or_else(
+                || h.ctx.content_rect().right() - 13.0,
+                |next| next.rect().left() - 6.0 - 28.0,
+            );
+            assert!(header.right() <= right, "{label}: {header:?} {right}");
+        }
+    }
+
     #[test]
     fn users_ignores_non_finite_and_negative_process_cpu() {
         use egui_kittest::kittest::Queryable;

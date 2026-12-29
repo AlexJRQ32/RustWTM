@@ -286,6 +286,9 @@ fn python(args: &[String]) -> Option<String> {
         if letters.is_empty() {
             return None; // Reads the program from its input.
         }
+        if arg == "--" {
+            return script(Kind::Python, args.next()?);
+        }
         if letters.starts_with('-') {
             if Kind::Python.takes_value(arg) {
                 args.next();
@@ -398,7 +401,10 @@ fn first_script(kind: Kind, args: &[String]) -> Option<String> {
         args.next_if(|a| *a == "exec");
     }
     while let Some(arg) = args.next() {
-        if kind.takes_value(arg) {
+        if kind == Kind::Node && arg == "-" {
+            // Node reads its script from stdin. Everything after it is an argument.
+            return None;
+        } else if kind.takes_value(arg) {
             args.next();
         } else if matches!(kind, Kind::Node | Kind::Bun | Kind::Deno) && is_inline_code(arg) {
             return None;
@@ -728,6 +734,21 @@ mod tests {
         }
         let from_address = running("deno.exe", "deno run https://secret@x.org/main.ts");
         assert_eq!(from_address.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn python_options_end_before_a_dash_prefixed_script() {
+        check("python.exe", "-- -tool.py sample.py", Some("-tool"));
+        check("python.exe", "-u -- -m.py sample.py", Some("-m"));
+        check("python.exe", "-- - sample.py", None);
+        check("python.exe", "--", None);
+    }
+
+    #[test]
+    fn node_stdin_arguments_are_not_script_names() {
+        check("node.exe", "- sample.js", None);
+        check("node.exe", "--require hook.js - sample.js", None);
+        check("node.exe", "-- - sample.js", None);
     }
 
     #[test]

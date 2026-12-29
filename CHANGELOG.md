@@ -14,11 +14,30 @@ All notable changes to this project are documented here. The format follows
   with a general name such as `index.js` comes with its project's folder. Its
   arguments are never shown there, as they can hold passwords.
 
+### Changed
+
+- **Users, Network, Services and Startup fit narrow windows better**: their
+  columns are narrower there, and the buttons that scroll to further columns
+  stand beside the table instead of over its rows.
+- The button that clears a search is inside the search field, so the filters
+  beside it no longer move.
+
 ### Fixed
 
 - **GPUs that only compute are shown under Performance**, with their load and
   memory: a second card such as an NVIDIA A2, whose driver runs it without
   graphics (MCDM), was listed only under Hardware specifications.
+- **A damaged core placement record no longer gets lost**: it is kept under
+  another name, what the journal beside it holds is still given back, and
+  placement goes on. A record that another program has locked is read again
+  until it opens, and no app is placed while its placement cannot be recorded.
+- **Making a CPU or memory limit stricter starts its waiting time again**, so
+  the governor, the memory guard and the rescue core no longer act on load
+  measured against the old limit.
+- An app added to the rescue core's exceptions gets every core back at once.
+- An app that comes back just as its hold time ends waits the whole
+  `hold_secs` again before its cores are separated.
+- `?` in a rule's pattern matches one letter for names with `İ` too.
 
 ## [0.46.10] - 2026-12-29
 
