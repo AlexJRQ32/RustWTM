@@ -34,7 +34,6 @@ All notable changes to this project are documented here. The format follows
 - **Making a CPU or memory limit stricter starts its waiting time again**, so
   the governor, the memory guard and the rescue core no longer act on load
   measured against the old limit.
-- An app added to the rescue core's exceptions gets every core back at once.
 - An app that comes back just as its hold time ends waits the whole
   `hold_secs` again before its cores are separated.
 - `?` in a rule's pattern matches one letter for names with `İ` too.
