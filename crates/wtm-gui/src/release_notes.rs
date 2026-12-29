@@ -113,7 +113,7 @@ pub fn show(ui: &mut Ui) {
             ui.label(
                 RichText::new(crate::i18n::format("What's new in {0}", &[version]))
                     .strong()
-                    .size(16.0),
+                    .size(18.0),
             );
             if !date.is_empty() {
                 ui.weak(date);
@@ -121,7 +121,7 @@ pub fn show(ui: &mut Ui) {
         });
         let id = ui.make_persistent_id("release-notes-open");
         let mut open = ui.data(|d| d.get_temp::<Option<bool>>(id)).flatten();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.small_button(crate::i18n::tr("Expand all")).clicked() {
                 open = Some(true);
             }

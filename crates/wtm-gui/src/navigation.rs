@@ -263,14 +263,14 @@ fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
 }
 
 /// Where a row's label starts, and the space kept free after it.
-pub const LABEL_LEFT: f32 = 38.0;
+pub const LABEL_LEFT: f32 = 42.0;
 pub const LABEL_RIGHT_GAP: f32 = 10.0;
 
 /// Decorative vector badge; the adjacent text carries its accessible name.
 pub fn badge(ui: &mut Ui, icon: Icon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, 0.0, color.gamma_multiply(0.13));
+        .rect_filled(rect, 5.0, color.gamma_multiply(0.13));
     paint(ui, rect, icon, color);
 }
 
@@ -328,7 +328,7 @@ pub fn group(ui: &mut Ui, label: &str, open: bool) -> egui::Response {
         );
     }
     let mut job =
-        egui::text::LayoutJob::simple_singleline(label.into(), FontId::proportional(10.0), color);
+        egui::text::LayoutJob::simple_singleline(label.into(), FontId::proportional(11.0), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 42.0).max(0.0));
     let galley = ui.painter().layout_job(job);
     // Nearer to its own pages than to those above.
@@ -338,8 +338,8 @@ pub fn group(ui: &mut Ui, label: &str, open: bool) -> egui::Response {
         galley,
         color,
     );
-    // Folded groups always show the chevron, as something is out of sight.
-    if active || !open {
+    // Keep the disclosure control discoverable without hovering.
+    {
         let at = |x: f32, y: f32| Pos2::new(rect.right() - 18.0 + x, middle + y);
         let points = if open {
             vec![at(-4.0, -2.0), at(0.0, 2.0), at(4.0, -2.0)]
@@ -402,7 +402,11 @@ pub fn row(
             egui::vec2(19.0, 19.0),
         ),
         icon,
-        color,
+        if selected || response.hovered() {
+            color
+        } else {
+            v.weak_text_color()
+        },
     );
     if !collapsed {
         let shortcut = matches!(icon, Icon::Search);

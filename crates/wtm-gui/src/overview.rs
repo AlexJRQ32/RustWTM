@@ -1381,12 +1381,17 @@ pub fn overview(
     let mut i = 0;
     while i < sections.len() {
         let card = sections[i];
-        // The two tables sit side by side on a wide window when next to each other.
+        // Pair adjacent sections only. Docker draws nothing without a report,
+        // so protection must retain the full width in that case.
         let pair = sections.get(i + 1).copied().filter(|next| {
             matches!(
                 (card, *next),
                 (Card::Busiest, Card::Recent) | (Card::Recent, Card::Busiest)
-            )
+            ) || (data.docker.report.is_some()
+                && matches!(
+                    (card, *next),
+                    (Card::Containers, Card::Protection) | (Card::Protection, Card::Containers)
+                ))
         });
         match pair {
             Some(next) if ui.available_width() >= TWO_CARDS => {
@@ -1766,7 +1771,7 @@ fn protection(ui: &mut Ui, data: &Data, commands: &mut Vec<UiCommand>) {
         return;
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if config.dry_run {
             pill(
                 ui,
@@ -1813,7 +1818,7 @@ fn protection(ui: &mut Ui, data: &Data, commands: &mut Vec<UiCommand>) {
     });
 
     let current = Preset::of(&config.governor);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(crate::i18n::tr("CPU protection level:"));
         // The levels as one segmented control.
         egui::Frame::new()
@@ -1821,7 +1826,7 @@ fn protection(ui: &mut Ui, data: &Data, commands: &mut Vec<UiCommand>) {
             .corner_radius(crate::theme::SURFACE_RADIUS)
             .inner_margin(2)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for p in Preset::ALL {
                         let button = egui::Button::selectable(
@@ -2070,6 +2075,8 @@ mod tests {
             );
         }
         // Next to each other, the two tables share a wide window.
+        let mut data = crate::ui_tests::data();
+        data.docker = std::sync::Arc::new(crate::containers::fixture());
         let mut h = egui_kittest::Harness::builder()
             .allow_missing_glyphs()
             .with_size([1300.0, 1600.0])
@@ -2077,9 +2084,13 @@ mod tests {
                 |ui, d: &mut Data| {
                     overview(ui, d, &Layout::default());
                 },
-                crate::ui_tests::data(),
+                data,
             );
         h.run();
+        let docker = h.get_by_label("Docker").rect();
+        let protection = h.get_by_label("Automatic protection").rect();
+        assert!(docker.max.x <= protection.min.x);
+        assert!((docker.min.y - protection.min.y).abs() < 1.0);
         let busiest = h.get_by_label("Busiest apps right now").rect();
         let recent = h.get_by_label("Recent automatic actions").rect();
         assert!(busiest.max.x <= recent.min.x, "{busiest:?} {recent:?}");

@@ -309,6 +309,11 @@ fn ensure_contrast(
     best
 }
 
+// Shared by the renderer and the link contrast calculation.
+const DARK_CANVAS: Color32 = Color32::from_rgb(18, 22, 30);
+const DARK_CARD: Color32 = Color32::from_rgb(29, 35, 46);
+const LIGHT_CANVAS: Color32 = Color32::from_rgb(241, 244, 249);
+
 fn selection_bg(accent: Color32, dark: bool, oled: bool) -> Color32 {
     if oled {
         if accent == ACCENT {
@@ -318,9 +323,9 @@ fn selection_bg(accent: Color32, dark: bool, oled: bool) -> Color32 {
         }
     } else if dark {
         if accent == ACCENT {
-            Color32::from_rgb(47, 40, 35)
+            Color32::from_rgb(55, 40, 34)
         } else {
-            blend_color(Color32::from_rgb(32, 32, 32), accent, 0.16)
+            blend_color(DARK_CANVAS, accent, 0.16)
         }
     } else if accent == ACCENT {
         Color32::from_rgb(255, 241, 228)
@@ -334,7 +339,7 @@ fn hyperlink_color(accent: Color32, dark: bool, oled: bool) -> Color32 {
         let surfaces = if oled {
             [Color32::BLACK, Color32::from_rgb(8, 8, 8)]
         } else {
-            [Color32::from_rgb(32, 32, 32), Color32::from_rgb(43, 43, 43)]
+            [DARK_CANVAS, DARK_CARD]
         };
         ensure_contrast(accent, &surfaces, Color32::WHITE, 4.5)
     } else {
@@ -343,16 +348,7 @@ fn hyperlink_color(accent: Color32, dark: bool, oled: bool) -> Color32 {
         } else {
             blend_color(Color32::BLACK, accent, 0.65)
         };
-        ensure_contrast(
-            base,
-            &[
-                Color32::from_rgb(243, 243, 243),
-                Color32::from_rgb(251, 251, 251),
-                Color32::WHITE,
-            ],
-            Color32::BLACK,
-            4.5,
-        )
+        ensure_contrast(base, &[LIGHT_CANVAS, Color32::WHITE], Color32::BLACK, 4.5)
     }
 }
 
@@ -658,21 +654,21 @@ pub fn apply(ctx: &egui::Context) {
             );
             v.hyperlink_color = hyperlink_color(active_accent, dark, false);
             if dark {
-                v.panel_fill = Color32::from_rgb(32, 32, 32);
-                v.window_fill = Color32::from_rgb(44, 44, 44);
-                v.extreme_bg_color = Color32::from_rgb(28, 28, 28);
-                v.faint_bg_color = Color32::from_rgb(50, 50, 50);
-                v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(222, 222, 222);
+                v.panel_fill = DARK_CANVAS;
+                v.window_fill = DARK_CARD;
+                v.extreme_bg_color = Color32::from_rgb(16, 19, 25);
+                v.faint_bg_color = Color32::from_rgb(38, 44, 55);
+                v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(221, 227, 236);
                 v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(58, 58, 58);
-                v.weak_text_color = Some(Color32::from_rgb(170, 170, 170));
+                v.weak_text_color = Some(Color32::from_rgb(161, 173, 192));
             } else {
-                v.panel_fill = Color32::from_rgb(243, 243, 243);
-                v.window_fill = Color32::from_rgb(251, 251, 251);
+                v.panel_fill = LIGHT_CANVAS;
+                v.window_fill = Color32::WHITE;
                 v.extreme_bg_color = Color32::WHITE;
                 v.faint_bg_color = Color32::from_rgb(245, 245, 245);
-                v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(36, 36, 36);
+                v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(30, 40, 56);
                 v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(229, 229, 229);
-                v.weak_text_color = Some(Color32::from_rgb(96, 96, 96));
+                v.weak_text_color = Some(Color32::from_rgb(84, 97, 116));
             }
             // Explicit widget colours prevent egui's default grey blocks from
             // breaking the surface hierarchy. Hover/focus remain distinct.
@@ -683,17 +679,17 @@ pub fn apply(ctx: &egui::Context) {
             };
             let border = control_border(dark);
             let resting = if dark {
-                Color32::from_rgb(55, 55, 55)
+                Color32::from_rgb(45, 52, 65)
             } else {
                 Color32::from_rgb(253, 253, 253)
             };
             let hover = if dark {
-                Color32::from_rgb(62, 62, 62)
+                Color32::from_rgb(56, 65, 81)
             } else {
                 Color32::from_rgb(246, 246, 246)
             };
             let active = if dark {
-                Color32::from_rgb(50, 50, 50)
+                Color32::from_rgb(38, 44, 55)
             } else {
                 Color32::from_rgb(240, 240, 240)
             };
@@ -721,7 +717,7 @@ pub fn apply(ctx: &egui::Context) {
             v.widgets.noninteractive.weak_bg_fill = v.window_fill;
             v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
             v.text_edit_bg_color = Some(if dark {
-                Color32::from_rgb(40, 40, 40)
+                Color32::from_rgb(24, 29, 38)
             } else {
                 Color32::WHITE
             });
@@ -826,9 +822,9 @@ fn apply_oled(ctx: &egui::Context, active_accent: Color32) {
 /// The hairline around controls and selected choices.
 fn control_border(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(64, 64, 64)
+        Color32::from_rgb(52, 60, 74)
     } else {
-        Color32::from_rgb(222, 222, 222)
+        Color32::from_rgb(221, 227, 236)
     }
 }
 
@@ -848,9 +844,9 @@ const FIELD_LIGHT: Color32 = Color32::from_rgb(241, 243, 247);
 /// Size of card titles and section labels.
 const TITLE_SIZE: f32 = 16.0;
 /// Rounding of buttons, fields and other controls.
-pub const CONTROL_RADIUS: CornerRadius = CornerRadius::same(4);
+pub const CONTROL_RADIUS: CornerRadius = CornerRadius::same(6);
 /// Rounding of cards, panels, menus and dialogs.
-pub const SURFACE_RADIUS: CornerRadius = CornerRadius::same(8);
+pub const SURFACE_RADIUS: CornerRadius = CornerRadius::same(10);
 
 /// Outer surfaces join at their borders; contents have their own breathing room.
 pub const CONTENT_PADDING: Margin = Margin::symmetric(12, 10);
@@ -1138,7 +1134,7 @@ pub fn chip_fill(ui: &Ui) -> Color32 {
     } else if is_frappe(ui.ctx()) {
         frappe::SURFACE1
     } else if ui.visuals().dark_mode {
-        Color32::from_rgb(64, 64, 64)
+        Color32::from_rgb(52, 60, 74)
     } else {
         Color32::WHITE
     }
@@ -1203,7 +1199,7 @@ pub fn geometry(ctx: &egui::Context) {
     });
 }
 
-/// A square panel with a title, for one section of a tab.
+/// A panel with a title, for one section of a tab.
 pub fn card<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     card_with(ui, title, &[], add)
 }
@@ -2019,9 +2015,9 @@ pub fn card_fill(ui: &Ui) -> Color32 {
     } else if is_frappe(ui.ctx()) {
         frappe::BASE
     } else if ui.visuals().dark_mode {
-        Color32::from_rgb(43, 43, 43)
+        DARK_CARD
     } else {
-        Color32::from_rgb(251, 251, 251)
+        Color32::WHITE
     }
 }
 
@@ -2766,16 +2762,11 @@ mod tests {
                         bad(),
                     ] {
                         assert!(contrast(text_color(ui, color), ui.visuals().panel_fill) >= 4.5);
-                        let card = if ui.visuals().dark_mode {
-                            Color32::from_rgb(26, 31, 38)
-                        } else {
-                            Color32::WHITE
-                        };
-                        assert!(contrast(text_color(ui, color), card) >= 4.5);
+                        assert!(contrast(text_color(ui, color), card_fill(ui)) >= 4.5);
                     }
-                    assert!(
-                        contrast(ui.visuals().weak_text_color(), ui.visuals().panel_fill) >= 4.5
-                    );
+                    for surface in [ui.visuals().panel_fill, card_fill(ui)] {
+                        assert!(contrast(ui.visuals().weak_text_color(), surface) >= 4.5);
+                    }
                     ui.label("Contrast checked");
                 });
             h.run();

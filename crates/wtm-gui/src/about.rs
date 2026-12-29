@@ -35,8 +35,37 @@ const HIGHLIGHTS: [(&str, &str); 6] = [
     ),
 ];
 
-/// Returns whether the user asked to check for updates.
-/// `diagnostics` makes the text "Copy diagnostic information" copies.
+/// Decorative signal traces live in their own gutter, clear of translated text.
+fn signal(ui: &Ui, rect: egui::Rect) {
+    let painter = ui.painter_at(rect);
+    let accent = crate::theme::accent_text(ui);
+    let secondary = crate::theme::memory();
+    for row in 0..9 {
+        for col in 0..24 {
+            let at = rect.lerp_inside(egui::vec2(col as f32 / 24.0, row as f32 / 8.0));
+            painter.circle_filled(at, 1.0, ui.visuals().text_color().gamma_multiply(0.13));
+        }
+    }
+    for i in 0..16 {
+        let t = i as f32 / 15.0;
+        let points = (0..=96)
+            .map(|j| {
+                let x = j as f32 / 96.0;
+                let y = 0.5
+                    + (x * 9.0 - t * 2.4).sin() * 0.18
+                    + (x * 15.0 + t * 1.6).cos() * 0.14
+                    + (t - 0.5) * 0.24;
+                rect.lerp_inside(egui::vec2(x, y))
+            })
+            .collect();
+        let color = secondary.lerp_to_gamma(accent, t);
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.5, color.gamma_multiply(0.4 + t * 0.6)),
+        ));
+    }
+}
+
 /// What the About page asks of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
@@ -57,187 +86,16 @@ pub fn about(
     frames: Option<crate::frames::Summary>,
     diagnostics: &dyn Fn() -> String,
 ) -> Asked {
-    use crate::backend::UpdateState;
-    let mut check = false;
-    let mut show_update = false;
+    let mut asked = Asked::Nothing;
     let mut bundle = false;
     let mut area = egui::ScrollArea::vertical().id_salt("about");
     if let Some(y) = crate::theme::take_scroll(ui, "about") {
         area = area.vertical_scroll_offset(y);
     }
     let out = area.show(ui, |ui| {
-        ui.add_space(0.0);
-        crate::theme::panel(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                // Drawn and uploaded once, not on every frame.
-                let id = egui::Id::unique("about-logo-texture");
-                let logo = ui
-                    .data(|d| d.get_temp::<egui::TextureHandle>(id))
-                    .unwrap_or_else(|| {
-                        let texture = ui.ctx().load_texture(
-                            "rustwtm-logo",
-                            egui::ColorImage::from_rgba_unmultiplied(
-                                [128, 128],
-                                &crate::logo::rgba(128),
-                            ),
-                            egui::TextureOptions::LINEAR,
-                        );
-                        ui.data_mut(|d| d.insert_temp(id, texture.clone()));
-                        texture
-                    });
-                let size = if ui.available_width() < 760.0 {
-                    64.0
-                } else {
-                    88.0
-                };
-                ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(size, size)));
-                ui.label(
-                    RichText::new("RustWTM")
-                        .size(34.0)
-                        .strong()
-                        .color(crate::theme::accent_text(ui)),
-                );
-                ui.label(
-                    RichText::new(crate::i18n::tr(
-                        "The Windows task manager that keeps your PC responsive",
-                    ))
-                    .size(18.0),
-                );
-                let version = ui.weak({
-                    let __wtm_i18n_0 = &(env!("CARGO_PKG_VERSION"));
-                    crate::i18n::format(
-                        "Version {0}  ·  MIT license  ·  written in Rust",
-                        &[__wtm_i18n_0.to_string()],
-                    )
-                });
-                crate::context_actions::menu(
-                    &version.interact(egui::Sense::click()),
-                    "about-version",
-                    |ui| {
-                        crate::context_actions::copy(ui, crate::i18n::tr("Version"), || {
-                            env!("CARGO_PKG_VERSION").into()
-                        });
-                        if !matches!(update, UpdateState::Checking | UpdateState::Installing(_))
-                            && crate::context_actions::action(
-                                ui,
-                                crate::i18n::tr("Check for updates"),
-                            )
-                        {
-                            check = true;
-                        }
-                    },
-                );
-                ui.vertical_centered(|ui| {
-                    let status = match update {
-                        UpdateState::Unknown => String::new(),
-                        UpdateState::Checking => crate::i18n::tr("Checking for updates…").into(),
-                        UpdateState::UpToDate => {
-                            crate::i18n::tr("You have the latest version.").into()
-                        }
-                        UpdateState::Available(r) if bar_hidden => crate::i18n::format(
-                            "Version {0} is available.",
-                            &[r.version_text()],
-                        ),
-                        UpdateState::Available(r) => {
-                            let __wtm_i18n_0 = &(r.version_text());
-                            crate::i18n::format(
-                                "Version {0} is available (see the bar at the top).",
-                                std::slice::from_ref(__wtm_i18n_0),
-                            )
-                        }
-                        UpdateState::Installing(r) => {
-                            let __wtm_i18n_0 = &(r.version_text());
-                            crate::i18n::format(
-                                "Installing {0}…",
-                                std::slice::from_ref(__wtm_i18n_0),
-                            )
-                        }
-                        UpdateState::Failed(e) => {
-                            crate::i18n::format("Update check failed: {0}", std::slice::from_ref(e))
-                        }
-                    };
-                    // The button centred, its outcome centred below it: a
-                    // fixed guess at their joint width left the button off
-                    // centre whenever there was no status yet.
-                    if ui
-                        .add_enabled(
-                            !matches!(update, UpdateState::Checking | UpdateState::Installing(_)),
-                            egui::Button::new(crate::i18n::tr("Check for updates")),
-                        )
-                        .clicked()
-                    {
-                        check = true;
-                    }
-                    if !status.is_empty() {
-                        ui.weak(status);
-                    }
-                    if bar_hidden
-                        && matches!(update, UpdateState::Available(_))
-                        && ui.button(crate::i18n::tr("Show the update")).clicked()
-                    {
-                        show_update = true;
-                    }
-                });
-                ui.add_space(0.0);
-
-                ui.label(
-                    RichText::new(crate::i18n::tr("An oxog.net project."))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.label(crate::i18n::format(
-                    "Maintained by {0}, {1}.",
-                    &[
-                        wtm_core::project::MAINTAINER.to_owned(),
-                        wtm_core::project::LOCATION.to_owned(),
-                    ],
-                ));
-                ui.horizontal_wrapped(|ui| {
-                    ui.hyperlink_to(
-                        RichText::new("rustwtm.com").size(16.0),
-                        wtm_core::project::HOMEPAGE,
-                    );
-                    ui.label("·");
-                    ui.hyperlink_to(RichText::new("github.com/rustwtm/rustwtm").size(16.0), REPO);
-                    ui.label("·");
-                    ui.hyperlink_to(
-                        RichText::new("oxog.net").size(16.0),
-                        wtm_core::project::ORGANIZATION_URL,
-                    );
-                });
-            });
-        });
-        ui.add_space(0.0);
+        asked = product_header(ui, update, bar_hidden);
         crate::release_notes::show(ui);
-        ui.add_space(0.0);
-        crate::theme::divider(ui);
-
-        let feature = |ui: &mut Ui, title: &str, text: &str| {
-            crate::theme::panel(ui, |ui| {
-                ui.set_min_height(82.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(title))
-                        .strong()
-                        .color(crate::theme::accent_text(ui)),
-                );
-                ui.add(egui::Label::new(crate::i18n::tr(text)).wrap());
-            });
-        };
-        if ui.available_width() >= 760.0 {
-            for pair in HIGHLIGHTS.chunks(2) {
-                ui.columns(2, |columns| {
-                    for (column, (title, text)) in columns.iter_mut().zip(pair) {
-                        feature(column, title, text);
-                    }
-                });
-            }
-        } else {
-            for (title, text) in HIGHLIGHTS {
-                feature(ui, title, text);
-            }
-        }
-        ui.add_space(0.0);
+        highlights(ui);
         crate::theme::divider(ui);
 
         ui.horizontal_wrapped(|ui| {
@@ -279,21 +137,211 @@ pub fn about(
             );
         });
         ui.add_space(0.0);
-        ui.weak(crate::i18n::tr("MIT-licensed open source software."));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::i18n::tr("An oxog.net project."));
+            ui.weak(crate::i18n::format(
+                "Maintained by {0}, {1}.",
+                &[
+                    wtm_core::project::MAINTAINER.to_owned(),
+                    wtm_core::project::LOCATION.to_owned(),
+                ],
+            ));
+            ui.weak(crate::i18n::tr("MIT-licensed open source software."));
+        });
         if let Some(f) = frames {
             ui.add_space(0.0);
             ui.weak(frame_timing(f));
         }
     });
     crate::theme::more_below(ui, "about", &out, ui.visuals().panel_fill);
+    if bundle { Asked::SupportBundle } else { asked }
+}
+
+fn product_header(ui: &mut Ui, update: &crate::backend::UpdateState, bar_hidden: bool) -> Asked {
+    use crate::backend::UpdateState;
+    let mut check = false;
+    let mut show_update = false;
+    crate::theme::panel(ui, |ui| {
+        let width = ui.available_width();
+        let art = if width >= 800.0 { width * 0.38 } else { 0.0 };
+        let header = ui
+            .scope(|ui| {
+                ui.set_width(width - art);
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+                // Drawn and uploaded once, not on every frame.
+                let id = egui::Id::unique("about-logo-texture");
+                let logo = ui
+                    .data(|d| d.get_temp::<egui::TextureHandle>(id))
+                    .unwrap_or_else(|| {
+                        let texture = ui.ctx().load_texture(
+                            "rustwtm-logo",
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [128, 128],
+                                &crate::logo::rgba(128),
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        );
+                        ui.data_mut(|d| d.insert_temp(id, texture.clone()));
+                        texture
+                    });
+                ui.horizontal(|ui| {
+                    let size = if art > 0.0 { 60.0 } else { 48.0 };
+                    ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::Vec2::splat(size)));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("RustWTM")
+                                .size(if art > 0.0 { 34.0 } else { 28.0 })
+                                .strong(),
+                        );
+                        let version = ui.weak(crate::i18n::format(
+                            "Version {0}  ·  MIT license  ·  written in Rust",
+                            &[env!("CARGO_PKG_VERSION").to_owned()],
+                        ));
+                        crate::context_actions::menu(
+                            &version.interact(egui::Sense::click()),
+                            "about-version",
+                            |ui| {
+                                crate::context_actions::copy(
+                                    ui,
+                                    crate::i18n::tr("Version"),
+                                    || env!("CARGO_PKG_VERSION").into(),
+                                );
+                                if !matches!(
+                                    update,
+                                    UpdateState::Checking | UpdateState::Installing(_)
+                                ) && crate::context_actions::action(
+                                    ui,
+                                    crate::i18n::tr("Check for updates"),
+                                ) {
+                                    check = true;
+                                }
+                            },
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new(crate::i18n::tr(
+                        "The Windows task manager that keeps your PC responsive",
+                    ))
+                    .size(17.0),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let status = match update {
+                        UpdateState::Unknown => String::new(),
+                        UpdateState::Checking => crate::i18n::tr("Checking for updates…").into(),
+                        UpdateState::UpToDate => {
+                            crate::i18n::tr("You have the latest version.").into()
+                        }
+                        UpdateState::Available(r) if bar_hidden => {
+                            crate::i18n::format("Version {0} is available.", &[r.version_text()])
+                        }
+                        UpdateState::Available(r) => {
+                            let __wtm_i18n_0 = &(r.version_text());
+                            crate::i18n::format(
+                                "Version {0} is available (see the bar at the top).",
+                                std::slice::from_ref(__wtm_i18n_0),
+                            )
+                        }
+                        UpdateState::Installing(r) => {
+                            let __wtm_i18n_0 = &(r.version_text());
+                            crate::i18n::format(
+                                "Installing {0}…",
+                                std::slice::from_ref(__wtm_i18n_0),
+                            )
+                        }
+                        UpdateState::Failed(e) => {
+                            crate::i18n::format("Update check failed: {0}", std::slice::from_ref(e))
+                        }
+                    };
+                    if crate::theme::primary_action(
+                        ui,
+                        !matches!(update, UpdateState::Checking | UpdateState::Installing(_)),
+                        crate::i18n::tr("Check for updates"),
+                    )
+                    .clicked()
+                    {
+                        check = true;
+                    }
+                    if !status.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(status).weak()).wrap());
+                    }
+                    if bar_hidden
+                        && matches!(update, UpdateState::Available(_))
+                        && ui.button(crate::i18n::tr("Show the update")).clicked()
+                    {
+                        show_update = true;
+                    }
+                });
+            })
+            .response
+            .rect;
+        if art > 0.0 {
+            signal(
+                ui,
+                egui::Rect::from_min_max(
+                    header.right_top() + egui::vec2(16.0, 0.0),
+                    egui::pos2(ui.max_rect().right(), header.bottom()),
+                ),
+            );
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to("rustwtm.com", wtm_core::project::HOMEPAGE);
+            ui.label("·");
+            ui.hyperlink_to("github.com/rustwtm/rustwtm", REPO);
+            ui.label("·");
+            ui.hyperlink_to("oxog.net", wtm_core::project::ORGANIZATION_URL);
+        });
+    });
     if show_update {
         Asked::ShowUpdate
-    } else if bundle {
-        Asked::SupportBundle
     } else if check {
         Asked::CheckForUpdates
     } else {
         Asked::Nothing
+    }
+}
+
+fn highlights(ui: &mut Ui) {
+    use crate::navigation::Icon;
+    let features = HIGHLIGHTS.into_iter().zip([
+        Icon::Cpu,
+        Icon::Limits,
+        Icon::Performance,
+        Icon::History,
+        Icon::Stop,
+        Icon::Shield,
+    ]);
+    let columns = if ui.available_width() >= 1050.0 {
+        3
+    } else if ui.available_width() >= 760.0 {
+        2
+    } else {
+        1
+    };
+    let mut features = features.peekable();
+    while features.peek().is_some() {
+        ui.columns(columns, |row| {
+            for (column, ((title, text), icon)) in row.iter_mut().zip(&mut features) {
+                crate::theme::panel(column, |ui| {
+                    ui.set_min_height(if columns == 3 { 108.0 } else { 82.0 });
+                    ui.horizontal(|ui| {
+                        crate::navigation::badge(ui, icon, crate::theme::accent_text(ui));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(crate::i18n::tr(title)).size(16.0).strong(),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    // Columns justify labels by default, leaving large gaps in short lines.
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(crate::i18n::tr(text)).wrap());
+                    });
+                });
+            }
+        });
     }
 }
 

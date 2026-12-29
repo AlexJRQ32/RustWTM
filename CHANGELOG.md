@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **New colours and rounder corners** in the light and dark themes: a cooler
+  background, cards that stand out more, and calmer icons in the sidebar.
+- **The About page is easier to read**: version and update check at the top,
+  what is new right below, and the highlights as cards with icons.
+- **Docker and Automatic protection share a row** on a wide Overview when they
+  are next to each other.
+
 ### Fixed
 
 - **The Live map no longer costs more beside another window**: it went on
