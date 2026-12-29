@@ -27,8 +27,13 @@ pub struct Viewers(Mutex<Option<(Instant, Option<Duration>)>>);
 impl Viewers {
     pub fn asked(&self, now: Instant) {
         let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let since = last.map(|(at, _)| now.saturating_duration_since(at));
-        *last = Some((now, since));
+        // IPC workers can acquire the lock out of timestamp order. Keep
+        // the latest request and its gap to the second latest.
+        *last = Some(match *last {
+            None => (now, None),
+            Some((at, _)) if now >= at => (now, Some(now - at)),
+            Some((at, gap)) => (at, Some(gap.map_or(at - now, |d| d.min(at - now)))),
+        });
     }
 
     /// Whether a client keeps asking.
@@ -182,6 +187,20 @@ mod tests {
         viewers.asked(at(11_000));
         assert!(viewers.live(at(12_000)));
         assert!(!viewers.live(at(14_000)), "closed");
+    }
+
+    #[test]
+    fn late_requests_keep_the_two_newest_view_times() {
+        let viewers = Viewers::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        viewers.asked(at(1_000));
+        viewers.asked(start);
+        assert!(viewers.live(at(2_600)));
+        viewers.asked(at(3_000));
+        viewers.asked(start);
+        assert!(viewers.live(at(4_000)));
+        assert!(!viewers.live(at(5_500)));
     }
 
     #[test]

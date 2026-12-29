@@ -552,6 +552,7 @@ pub struct Inputs<'a> {
 struct Seen {
     since: Instant,
     last: Instant,
+    absent: bool,
 }
 
 /// Makes plans; remembers when apps started and stopped running so splits
@@ -781,17 +782,24 @@ impl Placer {
             let seen = self.seen.entry(key).or_insert(Seen {
                 since: now,
                 last: now,
+                absent: false,
             });
+            // The first sample at expiry can already see the app again.
+            if seen.absent && now.duration_since(seen.last) >= hold {
+                seen.since = now;
+            }
+            seen.absent = false;
             seen.last = now;
             return now.duration_since(seen.since) >= hold;
         }
-        match self.seen.get(&key) {
+        match self.seen.get_mut(&key) {
             // Gone, but not for long: it counts if it ran for the hold
             // before it left. The time since does not count as running.
             Some(seen)
                 if seen.last.duration_since(seen.since) >= hold
                     && now.duration_since(seen.last) < hold =>
             {
+                seen.absent = true;
                 true
             }
             Some(_) => {
@@ -1484,6 +1492,22 @@ mod tests {
             world.plan(&mut placer, at(10)).splits.is_empty(),
             "gone for 5 s"
         );
+    }
+
+    #[test]
+    fn placement_audit_return_at_expiry_starts_a_new_hold() {
+        let mut placer = Placer::new(config(&SEPARATE.replace("hold_secs = 0", "hold_secs = 5")));
+        let mut world = World::new(vec![proc(10, 1, "game.exe"), proc(20, 1, "obs64.exe")]);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(world.plan(&mut placer, at(0)).splits.is_empty());
+        assert_eq!(world.plan(&mut placer, at(5)).splits.len(), 1);
+        world.procs.pop();
+        assert_eq!(world.plan(&mut placer, at(6)).splits.len(), 1);
+        world.procs.push(proc(30, 1, "obs64.exe"));
+        assert!(world.plan(&mut placer, at(10)).splits.is_empty());
+        assert!(world.plan(&mut placer, at(14)).splits.is_empty());
+        assert_eq!(world.plan(&mut placer, at(15)).splits.len(), 1);
     }
 
     #[test]

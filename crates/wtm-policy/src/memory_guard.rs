@@ -73,7 +73,7 @@ impl MemoryGuard {
     }
 
     pub fn set_config(&mut self, cfg: MemoryGuardConfig) {
-        if self.cfg.enabled != cfg.enabled {
+        if self.cfg.enabled != cfg.enabled || cfg.high_percent > self.cfg.high_percent {
             self.high_since = None;
         }
         self.cfg = cfg;
@@ -237,6 +237,21 @@ mod tests {
         // Pressure gone: the timer resets.
         assert!(g.tick(at(401), &snap(50)).is_empty());
         assert!(g.tick(at(402), &snap(95)).is_empty());
+    }
+
+    #[test]
+    fn stricter_thresholds_require_fresh_memory_pressure() {
+        let t = Instant::now();
+        let mut cfg = MemoryGuardConfig {
+            enabled: true,
+            ..MemoryGuardConfig::default()
+        };
+        let mut g = MemoryGuard::new(cfg.clone());
+        assert!(g.tick(t, &snap(91)).is_empty());
+        cfg.high_percent = 98.0;
+        g.set_config(cfg);
+        assert!(g.tick(t + Duration::from_secs(15), &snap(99)).is_empty());
+        assert!(!g.tick(t + Duration::from_secs(30), &snap(99)).is_empty());
     }
 
     #[test]

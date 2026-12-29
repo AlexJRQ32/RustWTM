@@ -48,8 +48,12 @@ impl Governor {
 
     /// Replaces the configuration, keeping track of already throttled processes.
     pub fn set_config(&mut self, cfg: GovernorConfig) {
-        if self.cfg.enabled != cfg.enabled {
+        // Earlier samples only prove a sustained crossing for an equal or looser threshold.
+        let toggled = self.cfg.enabled != cfg.enabled;
+        if toggled || cfg.high_cpu_percent > self.cfg.high_cpu_percent {
             self.high_since = None;
+        }
+        if toggled || cfg.recover_cpu_percent < self.cfg.recover_cpu_percent {
             self.low_since = None;
         }
         self.cfg = cfg;
@@ -281,6 +285,25 @@ mod tests {
                 Decision::Restore { .. } => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn stricter_thresholds_require_fresh_overload_and_recovery() {
+        let t = Instant::now();
+        let mut g = Governor::new(cfg());
+        let sample = |cpu| snap(cpu, vec![proc(10, "busy.exe", 60.0)]);
+        assert!(g.tick(t, &sample(91.0)).is_empty());
+        let mut config = cfg();
+        config.high_cpu_percent = 98.0;
+        g.set_config(config.clone());
+        assert!(g.tick(t + secs(3), &sample(99.0)).is_empty());
+        assert_eq!(g.tick(t + secs(6), &sample(99.0)).len(), 1);
+        assert!(g.tick(t + secs(7), &sample(65.0)).is_empty());
+        config.recover_cpu_percent = 50.0;
+        g.set_config(config);
+        assert!(g.tick(t + secs(12), &sample(45.0)).is_empty());
+        assert_eq!(g.tick(t + secs(17), &sample(45.0)).len(), 1);
+        assert_eq!(g.throttled_count(), 0);
     }
 
     #[test]

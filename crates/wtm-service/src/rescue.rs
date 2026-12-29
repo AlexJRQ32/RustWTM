@@ -137,6 +137,9 @@ struct Reported {
 /// it back again does nothing.
 struct Record {
     path: PathBuf,
+    /// An interrupted update can leave several possible writes for one process.
+    /// None is a confirmed placement by this run.
+    deferred: Vec<Written>,
     /// The record holds something else than what is placed now.
     outdated: bool,
     /// The last whole write failed: not tried again at once.
@@ -153,6 +156,7 @@ impl Record {
     fn new(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
+            deferred: Vec::new(),
             outdated: false,
             failed: false,
             whole_at: None,
@@ -169,12 +173,23 @@ impl Record {
 
     /// Everything recorded, oldest first, each write once. A line cut short
     /// by a crash was not followed by its write.
-    fn read(path: &Path) -> Vec<Written> {
-        let mut all: Vec<Written> = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let added = std::fs::read(Self::journal(path)).unwrap_or_default();
+    fn read(path: &Path) -> std::io::Result<(Vec<Written>, Option<serde_json::Error>)> {
+        fn read_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+            match std::fs::read(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                result => result.map(Some),
+            }
+        }
+        let snapshot = read_if_present(path)?;
+        let added = read_if_present(&Self::journal(path))?.unwrap_or_default();
+        // A bad snapshot does not invalidate independent journal entries.
+        let (mut all, damage) = match snapshot {
+            Some(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(entries) => (entries, None),
+                Err(error) => (Vec::<Written>::new(), Some(error)),
+            },
+            None => (Vec::new(), None),
+        };
         all.extend(
             added
                 .split(|b| *b == b'\n')
@@ -190,33 +205,63 @@ impl Record {
                 w.strict,
             ))
         });
-        all
+        Ok((all, damage))
+    }
+
+    /// Reserve the destination first: rename may replace an existing file.
+    fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+        let mut backup = path.with_extension("damaged.json");
+        let mut n = 0_u64;
+        loop {
+            match std::fs::File::create_new(&backup) {
+                Ok(file) => {
+                    drop(file);
+                    if let Err(error) = std::fs::rename(path, &backup) {
+                        let _ = std::fs::remove_file(&backup);
+                        return Err(error);
+                    }
+                    return Ok(backup);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                    backup = path.with_extension(format!("damaged.{n}.json"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Writes the whole record, `written` and `replaced`, which empties the
-    /// journal.
-    fn write(&mut self, written: &HashMap<Key, Written>, replaced: &[&Written]) {
+    /// journal. Returns whether the snapshot was published, even if journal
+    /// cleanup needs another attempt.
+    fn write(&mut self, written: &HashMap<Key, Written>, replaced: &[&Written]) -> bool {
         #[cfg(test)]
         {
             self.wholes += 1;
         }
-        let written: Vec<&Written> = written.values().chain(replaced.iter().copied()).collect();
+        let written: Vec<&Written> = written
+            .values()
+            .chain(replaced.iter().copied())
+            .chain(&self.deferred)
+            .collect();
         let result = serde_json::to_vec(&written)
             .map_err(std::io::Error::other)
             .and_then(|bytes| {
                 let temp = self.path.with_extension("json.tmp");
                 std::fs::write(&temp, bytes)?;
-                std::fs::rename(&temp, &self.path)?;
-                match std::fs::remove_file(Self::journal(&self.path)) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                    _ => Ok(()),
-                }
+                std::fs::rename(&temp, &self.path)
             });
+        let published = result.is_ok();
+        let result = result.and_then(|()| match std::fs::remove_file(Self::journal(&self.path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        });
         self.failed = result.is_err();
         self.outdated = self.failed || !replaced.is_empty();
         if let Err(e) = result {
-            tracing::warn!(error = %e, "placement record not written");
+            tracing::warn!(error = %e, published, "placement record update incomplete");
         }
+        published
     }
 
     /// Adds `new` to the journal.
@@ -252,7 +297,8 @@ pub struct Rescue {
     written: HashMap<Key, Written>,
     /// Refused, or confined by their own choice: left alone, and why.
     own: HashMap<Key, (ProcessRef, String)>,
-    /// Where writes are recorded; `None` in tests that need no record.
+    /// Do not start writing until both recovery inputs have been read.
+    pending_read: Option<PathBuf>,
     record: Option<Record>,
     reported: Reported,
 }
@@ -289,6 +335,7 @@ impl Rescue {
             writer,
             written: HashMap::new(),
             own: HashMap::new(),
+            pending_read: None,
             record: None,
             reported: Reported::default(),
         }
@@ -297,8 +344,33 @@ impl Rescue {
     /// Gives back what a previous run recorded and did not undo (it
     /// crashed or was killed), then records this run's writes at `path`.
     pub fn recover(&mut self, path: &Path) {
+        let recovery = Record::read(path).and_then(|(entries, damage)| {
+            if let Some(error) = damage {
+                let backup = Record::set_aside(path)?;
+                self.events.warn(
+                    None,
+                    format!(
+                        "damaged placement record saved as {} ({error}); recovering from journal",
+                        backup.display()
+                    ),
+                );
+            }
+            Ok(entries)
+        });
+        let entries = match recovery {
+            Ok(entries) => entries,
+            Err(error) => {
+                if self.pending_read.is_none() {
+                    tracing::warn!(%error, "placement recovery deferred");
+                    self.pending_read = Some(path.to_owned());
+                }
+                return;
+            }
+        };
+        self.pending_read = None;
         let mut given_back = HashSet::new();
-        for w in Record::read(path) {
+        let mut record = Record::new(path);
+        for w in entries {
             // The creation time in `target` makes a reused PID fail.
             match self.writer.release(&w) {
                 Ok(()) => {
@@ -307,9 +379,14 @@ impl Rescue {
                 Err(error) => {
                     let key = (w.target.pid, w.target.create_time);
                     tracing::warn!(pid = key.0, %error, "placement recovery deferred");
-                    self.written.insert(key, w);
+                    record.deferred.push(w);
                 }
             }
+        }
+        // A nonmatching version can succeed while the actual placement
+        // still needs a retry. Count the process only once all versions resolve.
+        for w in &record.deferred {
+            given_back.remove(&(w.target.pid, w.target.create_time));
         }
         let given_back = given_back.len();
         if given_back > 0 {
@@ -318,8 +395,24 @@ impl Rescue {
                 format!("every core given back to {given_back} apps placed before a restart"),
             );
         }
-        self.record = Some(Record::new(path));
+        self.record = Some(record);
         self.save();
+    }
+
+    fn retry_recovery(&mut self) {
+        // The lock may have cleared since the last tick, even at shutdown.
+        if let Some(path) = self.pending_read.clone() {
+            self.recover(&path);
+            return;
+        }
+        let Some(record) = &mut self.record else {
+            return;
+        };
+        let before = record.deferred.len();
+        record.deferred.retain(|w| self.writer.release(w).is_err());
+        if record.deferred.len() != before {
+            self.save();
+        }
     }
 
     /// Writes the whole record of what is placed now.
@@ -332,15 +425,16 @@ impl Rescue {
     /// Records the writes for `keys` that are about to be made, beside what
     /// they replace: whichever of the two a crash leaves on a process is given
     /// back.
-    fn save_added(&mut self, keys: &[Key], replaced: &[&Written]) {
+    fn save_added(&mut self, keys: &[Key], replaced: &[&Written]) -> bool {
         let Some(record) = &mut self.record else {
-            return;
+            return true;
         };
         let new = keys.iter().filter_map(|k| self.written.get(k));
         if let Err(e) = record.add(new) {
             tracing::warn!(error = %e, "placement journal not written");
-            record.write(&self.written, replaced);
+            return record.write(&self.written, replaced);
         }
+        true
     }
 
     /// Writes the whole record when it is outdated and was not written for a
@@ -462,6 +556,13 @@ impl Rescue {
         live: &HashSet<Key>,
         lookup: &mut dyn FnMut(&ProcessInfo, Detail) -> Option<String>,
     ) {
+        // Dry runs normally retry in release_all below.
+        if self.pending_read.is_some() || !self.dry_run || self.topology.is_none() {
+            self.retry_recovery();
+            if self.pending_read.is_some() {
+                return;
+            }
+        }
         let Some(topology) = self.topology.clone() else {
             return;
         };
@@ -491,7 +592,12 @@ impl Rescue {
         let cfg = self.policy.config().clone();
         let untouchable = |p: &ProcessInfo| ReserveConfig::untouchable(p.pid, &p.name);
         let keeps_all = |p: &ProcessInfo| cfg.exempts(&p.name);
-        let own: HashSet<Key> = self.own.keys().copied().collect();
+        let mut own: HashSet<Key> = self.own.keys().copied().collect();
+        if let Some(record) = &self.record {
+            for w in &record.deferred {
+                own.insert((w.target.pid, w.target.create_time));
+            }
+        }
         let inputs = Inputs {
             now,
             topology: &topology,
@@ -589,7 +695,16 @@ impl Rescue {
             }
             let keys: Vec<Key> = batch.iter().map(|b| b.0).collect();
             let replaced: Vec<&Written> = batch.iter().filter_map(|b| b.3.as_ref()).collect();
-            self.save_added(&keys, &replaced);
+            if !self.save_added(&keys, &replaced) {
+                // Discard provisional entries and retry on the next tick.
+                for (key, _, _, previous) in batch.drain(..) {
+                    if let Some(previous) = previous {
+                        self.written.insert(key, previous);
+                    } else {
+                        self.written.remove(&key);
+                    }
+                }
+            }
         }
         for i in 0..batch.len() {
             let (key, wanted, how, ours) = batch[i].clone();
@@ -704,6 +819,7 @@ impl Rescue {
 
     /// Gives every placed process every core back.
     pub fn release_all(&mut self, reason: &str) {
+        self.retry_recovery();
         self.own.clear();
         let keys: Vec<Key> = self.written.keys().copied().collect();
         let mut rescued = 0;
@@ -911,12 +1027,25 @@ mod tests {
 
     #[test]
     fn a_program_exempted_while_engaged_gets_every_core_back_at_once() {
-        let mut child = std::process::Command::new("ping")
-            .args(["-n", "30", "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
+        if wtm_sys::services::service_pid(wtm_ipc::SERVICE_NAME).is_some() {
+            eprintln!("skipped: the installed RustWTM service would compete for ping");
+            return;
+        }
+        struct Guard(std::process::Child);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = Guard(
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
         let ping = crate::test_util::wait_for("ping sampled", || {
             wtm_core::Sampler::new()
                 .sample()
@@ -953,8 +1082,6 @@ mod tests {
             assert_eq!(sets(), 0);
             assert_eq!(r.summary().unwrap().moved, 0);
         }
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
 
@@ -972,6 +1099,7 @@ mod placement_tests {
         own: Arc<Mutex<HashSet<u32>>>,
         fail_place: Arc<Mutex<HashSet<u32>>>,
         fail_release: Arc<Mutex<HashSet<u32>>>,
+        fail_release_cpus: Option<Vec<u32>>,
     }
 
     impl Fake {
@@ -1012,11 +1140,12 @@ mod placement_tests {
                 .lock()
                 .unwrap()
                 .push(format!("release {}", written.target.pid));
-            if self
-                .fail_release
-                .lock()
-                .unwrap()
-                .contains(&written.target.pid)
+            if self.fail_release_cpus.as_ref() == Some(&written.cpus)
+                || self
+                    .fail_release
+                    .lock()
+                    .unwrap()
+                    .contains(&written.target.pid)
             {
                 Err("release refused".into())
             } else {
@@ -1137,7 +1266,277 @@ mod placement_tests {
     }
 
     fn recorded(path: &Path) -> Vec<Written> {
-        Record::read(path)
+        // Fallback tests deliberately block the journal with a directory.
+        if Record::journal(path).is_dir() {
+            return serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        }
+        let (entries, damage) = Record::read(path).unwrap();
+        assert!(damage.is_none(), "invalid placement snapshot: {damage:?}");
+        entries
+    }
+
+    #[test]
+    fn exemption_immediately_releases_only_our_placements() {
+        let fake = Fake::default();
+        fake.own.lock().unwrap().insert(20);
+        let cfg = ReserveConfig {
+            sustain_secs: 0,
+            ..ReserveConfig::default()
+        };
+        let mut r = Rescue::with(
+            cfg.clone(),
+            false,
+            EventLog::default(),
+            Some(hybrid()),
+            Box::new(fake.clone()),
+        );
+        let t = Instant::now();
+        let snap = snapshot(99.0, vec![proc(10, "ping.exe"), proc(20, "ping.exe")]);
+        tick(&mut r, t, &snap);
+        assert_eq!(r.summary().unwrap().moved, 1);
+        assert!(r.written.contains_key(&(10, 10)));
+        assert!(r.own.contains_key(&(20, 20)));
+        fake.take();
+
+        r.configure(
+            ReserveConfig {
+                exempt: vec!["PING.EXE".into()],
+                ..cfg
+            },
+            false,
+        );
+        assert_eq!(fake.take(), ["release 10"]);
+        assert!(r.written.is_empty());
+        tick(&mut r, t + Duration::from_secs(1), &snap);
+        assert!(fake.take().is_empty());
+        assert_eq!(r.summary().unwrap().moved, 0);
+    }
+
+    #[test]
+    fn placement_audit_waits_for_a_writable_recovery_record() {
+        let fake = Fake::default();
+        let mut r = rescue(&fake, &EventLog::default());
+        let dir = record_path("missing-parent");
+        let path = dir.join("placement.json");
+        assert!(!dir.exists());
+        r.recover(&path);
+        r.set_placement(placement(PIN));
+        let t = Instant::now();
+        let snap = snapshot(10.0, vec![proc(10, "a.exe")]);
+        tick(&mut r, t, &snap);
+        assert!(fake.take().is_empty(), "unrecorded placement");
+        assert!(r.written.is_empty());
+
+        std::fs::create_dir(&dir).unwrap();
+        tick(&mut r, t + Duration::from_secs(1), &snap);
+        assert_eq!(fake.take().len(), 1);
+        assert_eq!(recorded(&path), [r.written[&(10, 10)].clone()]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_snapshot_keeps_its_bytes_and_allows_journal_recovery_and_rescue() {
+        let dir = record_path("damaged-snapshot");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("placement.json");
+        let previous = dir.join("placement.damaged.json");
+        std::fs::write(&previous, b"earlier damage").unwrap();
+        let valid = serde_json::to_vec(&[entry(10, vec![256])]).unwrap();
+        let truncated = &valid[..valid.len() - 1];
+        std::fs::write(&path, truncated).unwrap();
+        Record::new(&path).add([&entry(20, vec![257])]).unwrap();
+
+        let fake = Fake::default();
+        let events = EventLog::default();
+        let mut r = Rescue::with(
+            ReserveConfig::default(),
+            false,
+            events.clone(),
+            Some(hybrid()),
+            Box::new(fake.clone()),
+        );
+        r.recover(&path);
+        assert_eq!(fake.take(), ["release 20"]);
+        assert_eq!(std::fs::read(&previous).unwrap(), b"earlier damage");
+        let backup = dir.join("placement.damaged.1.json");
+        assert_eq!(std::fs::read(&backup).unwrap(), truncated);
+        assert!(
+            messages(&events)
+                .iter()
+                .any(|m| m.contains("placement.damaged.1.json"))
+        );
+        assert!(recorded(&path).is_empty());
+
+        let t = Instant::now();
+        let snap = snapshot(99.0, vec![proc(30, "a.exe")]);
+        tick(&mut r, t, &snap);
+        tick(&mut r, t + Duration::from_secs(3), &snap);
+        assert_eq!(r.summary().unwrap().moved, 1);
+        assert_eq!(fake.take().len(), 1);
+        drop(r);
+        let mut next = rescue(&fake, &events);
+        next.recover(&path);
+        assert_eq!(fake.take(), ["release 30"]);
+        assert_eq!(std::fs::read(&backup).unwrap(), truncated);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn locked_recovery_input_survives_until_both_files_can_be_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for journal in [false, true] {
+            let path = record_path(if journal {
+                "locked-journal"
+            } else {
+                "locked-snapshot"
+            });
+            let log = Record::journal(&path);
+            let old = entry(10, vec![256]);
+            let new = entry(20, vec![257]);
+            std::fs::write(&path, serde_json::to_vec(&[&old]).unwrap()).unwrap();
+            Record::new(&path).add([&new]).unwrap();
+            let locked = if journal { &log } else { &path };
+            // Deny reads but allow writes and deletion.
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(6)
+                .open(locked)
+                .unwrap();
+            assert_eq!(std::fs::read(locked).unwrap_err().raw_os_error(), Some(32));
+            let fake = Fake::default();
+            let mut r = rescue(&fake, &EventLog::default());
+            r.recover(&path);
+            r.set_placement(placement(PIN));
+            let t = Instant::now();
+            let snap = snapshot(10.0, vec![proc(30, "a.exe")]);
+            tick(&mut r, t, &snap);
+            drop(handle);
+            assert_eq!(recorded(&path), [old, new]);
+            assert!(fake.take().is_empty());
+
+            tick(&mut r, t + Duration::from_secs(1), &snap);
+            assert_eq!(
+                fake.take(),
+                ["release 10", "release 20", "place 30 [256, 257] CpuSets"]
+            );
+            r.release_all("test done");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn shutdown_retries_unread_records_and_keeps_failed_releases() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = record_path("shutdown-retry");
+        let old = entry(10, vec![256]);
+        let new = entry(20, vec![257]);
+        std::fs::write(&path, serde_json::to_vec(&[&old]).unwrap()).unwrap();
+        Record::new(&path).add([&new]).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(6)
+            .open(&path)
+            .unwrap();
+        let fake = Fake::default();
+        fake.fail_release.lock().unwrap().insert(20);
+        let mut r = rescue(&fake, &EventLog::default());
+        r.recover(&path);
+        assert!(fake.take().is_empty());
+        drop(lock);
+
+        // Shutdown can arrive before another sampling tick.
+        r.release_all("service stopping");
+        assert_eq!(fake.take(), ["release 10", "release 20"]);
+        assert_eq!(recorded(&path), [new]);
+        drop(r);
+
+        fake.fail_release.lock().unwrap().clear();
+        let mut next = rescue(&fake, &EventLog::default());
+        next.recover(&path);
+        assert_eq!(fake.take(), ["release 20"]);
+        assert!(recorded(&path).is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn restart_recovery_counts_only_fully_resolved_processes() {
+        let fake = Fake {
+            fail_release_cpus: Some(vec![257]),
+            ..Fake::default()
+        };
+        for failed_first in [false, true] {
+            let path = record_path("mixed-release");
+            let pending = entry(10, vec![257]);
+            let mut versions = [entry(10, vec![256]), pending.clone()];
+            if failed_first {
+                versions.reverse();
+            }
+            std::fs::write(&path, serde_json::to_vec(&versions[..1]).unwrap()).unwrap();
+            Record::new(&path)
+                .add([&versions[1], &entry(20, vec![258]), &entry(30, vec![259])])
+                .unwrap();
+            let events = EventLog::default();
+            let mut r = rescue(&fake, &events);
+            r.recover(&path);
+            assert_eq!(recorded(&path), [pending]);
+            assert_eq!(
+                messages(&events),
+                ["every core given back to 2 apps placed before a restart"]
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn restart_recovery_keeps_both_sides_of_an_interrupted_update() {
+        let path = record_path("pending-versions");
+        let old = entry(10, vec![256]);
+        let new = entry(10, vec![257]);
+        std::fs::write(&path, serde_json::to_vec(&[&old]).unwrap()).unwrap();
+        Record::new(&path).add([&new]).unwrap();
+        let fake = Fake::default();
+        fake.fail_release.lock().unwrap().insert(10);
+        let mut r = rescue(&fake, &EventLog::default());
+        r.recover(&path);
+        assert_eq!(fake.take(), ["release 10", "release 10"]);
+        assert_eq!(recorded(&path), [old, new]);
+
+        fake.fail_release.lock().unwrap().clear();
+        let snap = snapshot(10.0, vec![proc(10, "game.exe")]);
+        tick(&mut r, Instant::now(), &snap);
+        assert_eq!(fake.take(), ["release 10", "release 10"]);
+        assert!(recorded(&path).is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn restart_recovery_retries_before_applying_the_same_pin() {
+        let path = record_path("pending-pin");
+        let mut pending = entry(10, vec![256, 257]);
+        pending.target = ProcessRef::from(&proc(10, "a.exe"));
+        pending.rescue = false;
+        pending.entries = true;
+        Record::new(&path).add([&pending]).unwrap();
+        let fake = Fake::default();
+        fake.fail_release.lock().unwrap().insert(10);
+        let mut r = rescue(&fake, &EventLog::default());
+        r.recover(&path);
+        assert_eq!(fake.take(), ["release 10"]);
+        r.set_placement(placement(PIN));
+        let t = Instant::now();
+        let snap = snapshot(10.0, vec![proc(10, "a.exe")]);
+        tick(&mut r, t, &snap);
+        assert_eq!(fake.take(), ["release 10"]);
+        assert!(r.placement_status().unwrap().placed.is_empty());
+
+        fake.fail_release.lock().unwrap().clear();
+        tick(&mut r, t + Duration::from_secs(1), &snap);
+        assert_eq!(fake.take(), ["release 10", "place 10 [256, 257] CpuSets"]);
+        assert_eq!(r.placement_status().unwrap().placed.len(), 1);
+        r.release_all("test done");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1677,7 +2076,7 @@ cores = 1",
                 ours: Option<&Written>,
             ) -> Result<Placed, String> {
                 if ours.is_some() {
-                    let entries = Record::read(&self.path);
+                    let entries = recorded(&self.path);
                     self.seen_during_place
                         .lock()
                         .unwrap()
@@ -1812,7 +2211,7 @@ cores = 1",
             &snapshot(10.0, vec![proc(10, "a.exe"), proc(20, "b.exe")]),
         );
 
-        let recorded = Record::read(&path);
+        let recorded = recorded(&path);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(r.written[&(20, 20)].cpus, vec![256, 257]);
         assert!(

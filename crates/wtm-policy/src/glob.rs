@@ -7,6 +7,15 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             a.eq_ignore_ascii_case(&b)
         });
     }
+    // Lowercasing can expand a single character (İ becomes i plus a dot).
+    // Keep the original boundaries when counting characters with '?'.
+    if pattern.contains('?') && text.chars().any(|c| c.to_lowercase().len() > 1) {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        return wildcard(&p, &t, '*', '?', |a, b| {
+            a.to_lowercase().eq(b.to_lowercase())
+        });
+    }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
     wildcard(&p, &t, '*', '?', |a, b| a == b)
@@ -63,6 +72,14 @@ fn wildcard<T: Copy + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::{contains_ignore_case, glob_match, wildcard};
+
+    #[test]
+    fn question_mark_counts_original_characters() {
+        assert!(glob_match("?.exe", "İ.exe"));
+        assert!(!glob_match("??.exe", "İ.exe"));
+        assert!(glob_match("*?Z", "aİz"));
+        assert!(glob_match("İ?", "İx"));
+    }
 
     #[test]
     fn wildcards() {

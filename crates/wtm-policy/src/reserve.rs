@@ -111,7 +111,12 @@ impl RescueCore {
 
     /// Takes effect on the next tick; turning the rescue core off releases it.
     pub fn set_config(&mut self, cfg: ReserveConfig) {
-        if self.cfg.rescue_core != cfg.rescue_core {
+        let stricter = if self.engaged {
+            cfg.release_cpu_percent < self.cfg.release_cpu_percent
+        } else {
+            cfg.trigger_cpu_percent > self.cfg.trigger_cpu_percent
+        };
+        if self.cfg.rescue_core != cfg.rescue_core || stricter {
             self.since = None;
         }
         self.cfg = cfg;
@@ -199,6 +204,23 @@ mod tests {
         });
         assert_eq!(r.tick(t, 100.0), Some(RescueStep::Release));
         assert_eq!(r.tick(t, 100.0), None);
+    }
+
+    #[test]
+    fn stricter_thresholds_require_fresh_rescue_and_release_windows() {
+        let t = Instant::now();
+        let mut cfg = ReserveConfig::default();
+        let mut r = RescueCore::new(cfg.clone());
+        assert_eq!(r.tick(t, 96.0), None);
+        cfg.trigger_cpu_percent = 98.0;
+        r.set_config(cfg.clone());
+        assert_eq!(r.tick(secs(t, 3), 99.0), None);
+        assert_eq!(r.tick(secs(t, 6), 99.0), Some(RescueStep::Engage));
+        assert_eq!(r.tick(secs(t, 7), 70.0), None);
+        cfg.release_cpu_percent = 50.0;
+        r.set_config(cfg);
+        assert_eq!(r.tick(secs(t, 17), 45.0), None);
+        assert_eq!(r.tick(secs(t, 27), 45.0), Some(RescueStep::Release));
     }
 
     #[test]
