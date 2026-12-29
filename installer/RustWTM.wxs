@@ -10,7 +10,7 @@
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
-  <Package Name="RustWTM"
+  <Package Name="Administrador de tareas"
            Manufacturer="OXOGNET OÜ"
            Version="$(Version)"
            UpgradeCode="31A0E74F-195E-4454-8EFF-60024395D197"
@@ -121,8 +121,8 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut">
         <Shortcut Id="GuiShortcut"
-                  Name="RustWTM"
-                  Description="RustWTM task manager"
+                  Name="Administrador de tareas"
+                  Description="Administrador de tareas"
                   Target="[INSTALLFOLDER]rustwtm.exe"
                   Icon="RustWTM.ico"
                   WorkingDirectory="INSTALLFOLDER" />

@@ -190,7 +190,7 @@ fn product_header(ui: &mut Ui, update: &crate::backend::UpdateState, bar_hidden:
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
-                            RichText::new("RustWTM")
+                            RichText::new("Administrador de tareas")
                                 .size(if art > 0.0 { 34.0 } else { 28.0 })
                                 .strong(),
                         );

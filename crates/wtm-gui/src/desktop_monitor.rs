@@ -102,7 +102,7 @@ impl View {
         });
         let mut builder = egui::ViewportBuilder::default()
             // Not "RustWTM": a second start looks the main window up by title.
-            .with_title("RustWTM desktop monitor")
+            .with_title("Administrador de tareas desktop monitor")
             .with_inner_size(size)
             .with_decorations(false)
             .with_resizable(false)
@@ -502,7 +502,7 @@ mod tests {
                 lock(&seen).push(
                     windows
                         .iter()
-                        .any(|w| w.visible && w.title == "RustWTM desktop monitor"),
+                        .any(|w| w.visible && w.title == "Administrador de tareas desktop monitor"),
                 );
             }
         });

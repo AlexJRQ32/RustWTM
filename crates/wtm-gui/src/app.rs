@@ -435,7 +435,7 @@ fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
                 ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(28.0, 28.0)));
                 if !collapsed {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("RustWTM").size(18.0).strong());
+                        ui.label(RichText::new("Administrador de tareas").size(18.0).strong());
                         ui.label(
                             RichText::new(crate::i18n::tr("SYSTEM MONITOR"))
                                 .size(9.0)
@@ -1244,12 +1244,12 @@ impl eframe::App for App {
         );
         if let (Some(cpu), Some(memory)) = (readings[0].value, readings[1].value) {
             tray.set_tooltip(crate::i18n::format(
-                "RustWTM - CPU {0}%, memory {1}%",
+                "Administrador de tareas - CPU {0}%, memory {1}%",
                 &[cpu.to_string(), memory.to_string()],
             ));
             tray.set_load(f32::from(cpu));
         } else {
-            tray.set_tooltip(format!("RustWTM · {}", crate::i18n::tr("Unavailable")));
+            tray.set_tooltip(format!("Administrador de tareas · {}", crate::i18n::tr("Unavailable")));
             tray.clear_load();
         }
         tray.set_numbers(ctx, &self.state.numeric_tray, readings);

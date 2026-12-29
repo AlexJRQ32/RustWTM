@@ -211,7 +211,7 @@ impl Tray {
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip("RustWTM")
+            .with_tooltip("Administrador de tareas")
             .with_icon(icon()?)
             .build()
             .ok()?;
@@ -229,7 +229,7 @@ impl Tray {
             notify,
             exit,
             icon,
-            tooltip: "RustWTM".into(),
+            tooltip: "Administrador de tareas".into(),
             load_step: None,
         })
     }

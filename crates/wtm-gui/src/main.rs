@@ -109,7 +109,7 @@ fn restore_window_bounds(viewport: egui::ViewportBuilder) -> egui::ViewportBuild
 /// overhead.
 fn options(visible: bool, transparent: bool) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("RustWTM")
+        .with_title("Administrador de tareas")
         .with_visible(visible)
         .with_inner_size(DEFAULT_WINDOW_SIZE)
         .with_min_inner_size(MIN_WINDOW_SIZE)
@@ -227,7 +227,7 @@ fn main() -> eframe::Result {
         }
     }
     eframe::run_native(
-        "RustWTM",
+        "Administrador de tareas",
         options,
         Box::new(move |cc| {
             // Signing out, shutting down or an installer replacing our files
@@ -306,7 +306,7 @@ fn wants_elevated_wake(elevated: bool, administrator: bool, scheduled: bool) -> 
 /// it is looked for a few times.
 fn show_other_instance() {
     for _ in 0..10 {
-        if let Some((window, _)) = wtm_core::window::find_other("RustWTM") {
+        if let Some((window, _)) = wtm_core::window::find_other("Administrador de tareas") {
             wtm_core::window::bring_to_front(window);
             wtm_core::window::release_topmost(window);
             return;

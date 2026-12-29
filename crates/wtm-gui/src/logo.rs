@@ -1,28 +1,32 @@
-//! The RustWTM logo, drawn in code so every size is crisp: a gauge whose arc
-//! runs from green to orange and a needle held in check, on a dark tile.
+//! The RustWTM logo, drawn in code so every size is crisp: a green heartbeat
+//! trace on a dark gridded tile (an Activity Monitor-style pulse).
 //!
 //! Used for the window and tray icons; the tests also write the committed
 //! `assets/rustwtm.ico` (embedded in the executables and the installer) and
 //! `assets/logo.svg`.
 
-use std::f32::consts::PI;
+const BG_TOP: [f32; 3] = [0.115, 0.118, 0.130];
+const BG_BOTTOM: [f32; 3] = [0.028, 0.030, 0.035];
+const GRID: [f32; 3] = [0.20, 0.21, 0.235];
+const GREEN: [f32; 3] = [0.188, 0.820, 0.345];
+const GREEN_BRIGHT: [f32; 3] = [0.36, 0.95, 0.55];
 
-const BG_TOP: [f32; 3] = [0.17, 0.18, 0.28];
-const BG_BOTTOM: [f32; 3] = [0.09, 0.10, 0.17];
-const TRACK: [f32; 3] = [0.30, 0.32, 0.42];
-const GREEN: [f32; 3] = [0.31, 0.78, 0.47];
-const ORANGE: [f32; 3] = [0.87, 0.47, 0.24];
-const WHITE: [f32; 3] = [0.97, 0.97, 0.98];
+/// Heartbeat trace in unit coordinates (0..1, y down).
+const TRACE: [(f32, f32); 7] = [
+    (0.07, 0.56),
+    (0.33, 0.56),
+    (0.43, 0.68),
+    (0.52, 0.22),
+    (0.61, 0.80),
+    (0.67, 0.56),
+    (0.93, 0.56),
+];
+const TRACE_WIDTH: f32 = 0.065;
+const GLOW_WIDTH: f32 = 0.16;
 
-/// Gauge geometry in unit coordinates (0..1, y down).
-const CENTER: (f32, f32) = (0.5, 0.58);
-const RADIUS: f32 = 0.30;
-const RING: f32 = 0.085;
-/// The arc spans 240 degrees, from lower left to lower right.
-const START: f32 = 210.0;
-const SPAN: f32 = 240.0;
-/// How far the needle and the coloured part of the arc reach.
-const LEVEL: f32 = 0.68;
+/// Grid lines, in unit coordinates.
+const GRID_X: [f32; 3] = [0.25, 0.5, 0.75];
+const GRID_Y: [f32; 3] = [0.30, 0.50, 0.70];
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
@@ -48,30 +52,18 @@ fn segment(x: f32, y: f32, a: (f32, f32), b: (f32, f32), w: f32) -> f32 {
     ((px - bx * h).powi(2) + (py - by * h).powi(2)).sqrt() - w / 2.0
 }
 
-/// Angle of the gauge at `t` (0 = start, 1 = end), in radians, maths
-/// orientation (counter-clockwise, y up).
-fn gauge_angle(t: f32) -> f32 {
-    (START - SPAN * t) * PI / 180.0
-}
-
-/// Position along the arc (0..1) of the direction (dx, dy), if on the arc.
-fn arc_position(dx: f32, dy: f32) -> Option<f32> {
-    let deg = (-dy).atan2(dx).to_degrees(); // y up
-    // Measured clockwise from START.
-    let along = (START - deg).rem_euclid(360.0);
-    (along <= SPAN).then_some(along / SPAN)
+/// Distance from (x, y) to the heartbeat trace, drawn `w` wide.
+fn trace_distance(x: f32, y: f32, w: f32) -> f32 {
+    TRACE
+        .windows(2)
+        .map(|pair| segment(x, y, pair[0], pair[1], w))
+        .fold(f32::INFINITY, f32::min)
 }
 
 /// Premultiplied-free RGBA of the logo at `size` x `size` pixels.
 pub fn rgba(size: u32) -> Vec<u8> {
     let px = 1.0 / size as f32;
     let mut out = Vec::with_capacity((size * size * 4) as usize);
-    let tip_angle = gauge_angle(LEVEL);
-    let needle_len = RADIUS - RING * 0.2;
-    let tip = (
-        CENTER.0 + tip_angle.cos() * needle_len,
-        CENTER.1 - tip_angle.sin() * needle_len,
-    );
     for row in 0..size {
         for col in 0..size {
             let x = (col as f32 + 0.5) * px;
@@ -81,37 +73,20 @@ pub fn rgba(size: u32) -> Vec<u8> {
             let tile = cover(rounded_square(x, y, 0.22), px);
             let mut color = mix(BG_TOP, BG_BOTTOM, y);
 
-            // Arc: a ring clipped to the gauge span, with round caps.
-            let (dx, dy) = (x - CENTER.0, y - CENTER.1);
-            let dist = (dx * dx + dy * dy).sqrt();
-            let ring = (dist - RADIUS).abs() - RING / 2.0;
-            let pos = arc_position(dx, dy);
-            let cap = |t: f32| {
-                let a = gauge_angle(t);
-                let c = (CENTER.0 + a.cos() * RADIUS, CENTER.1 - a.sin() * RADIUS);
-                ((x - c.0).powi(2) + (y - c.1).powi(2)).sqrt() - RING / 2.0
-            };
-            let arc = match pos {
-                Some(_) => ring,
-                None => cap(0.0).min(cap(1.0)),
-            };
-            let arc_cover = cover(arc, px);
-            if arc_cover > 0.0 {
-                let t = pos.unwrap_or(if cap(0.0) < cap(1.0) { 0.0 } else { 1.0 });
-                let lit = if t <= LEVEL {
-                    mix(GREEN, ORANGE, t / LEVEL)
-                } else {
-                    TRACK
-                };
-                color = mix(color, lit, arc_cover);
-            }
+            // Faint grid.
+            let grid = GRID_X
+                .iter()
+                .map(|&gx| (x - gx).abs())
+                .chain(GRID_Y.iter().map(|&gy| (y - gy).abs()))
+                .fold(f32::INFINITY, f32::min)
+                - 0.004;
+            color = mix(color, GRID, cover(grid, px) * 0.7);
 
-            // Needle and hub.
-            let needle =
-                segment(x, y, CENTER, tip, 0.055).min(((dx * dx + dy * dy).sqrt()) - 0.075);
-            color = mix(color, WHITE, cover(needle, px));
-            // A small dark dot in the hub.
-            color = mix(color, BG_BOTTOM, cover(dist - 0.028, px));
+            // Soft glow, then the bright trace on top.
+            let glow = trace_distance(x, y, GLOW_WIDTH);
+            color = mix(color, GREEN, cover(glow, px) * 0.22);
+            let line = trace_distance(x, y, TRACE_WIDTH);
+            color = mix(color, GREEN_BRIGHT, cover(line, px));
 
             out.extend(color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8));
             out.push((tile * 255.0).round() as u8);
@@ -172,19 +147,6 @@ fn bmp(size: u32) -> Vec<u8> {
 /// The logo as an SVG document (README, website).
 #[cfg(test)]
 pub fn svg() -> String {
-    let point = |t: f32, r: f32| {
-        let a = gauge_angle(t);
-        (
-            (CENTER.0 + a.cos() * r) * 256.0,
-            (CENTER.1 - a.sin() * r) * 256.0,
-        )
-    };
-    let r = RADIUS * 256.0;
-    let (sx, sy) = point(0.0, RADIUS);
-    let (lx, ly) = point(LEVEL, RADIUS);
-    let (ex, ey) = point(1.0, RADIUS);
-    let (tx, ty) = point(LEVEL, RADIUS - RING * 0.2);
-    let (cx, cy) = (CENTER.0 * 256.0, CENTER.1 * 256.0);
     let hex = |c: [f32; 3]| {
         format!(
             "#{:02x}{:02x}{:02x}",
@@ -193,8 +155,26 @@ pub fn svg() -> String {
             (c[2] * 255.0).round() as u8
         )
     };
-    let w = RING * 256.0;
-    // Both parts are under 180 degrees and run clockwise on screen.
+    let points = TRACE
+        .iter()
+        .map(|&(x, y)| format!("{:.1},{:.1}", x * 256.0, y * 256.0))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut grid = String::new();
+    for gx in GRID_X {
+        grid.push_str(&format!(
+            "  <line x1=\"{:.1}\" y1=\"32\" x2=\"{:.1}\" y2=\"224\"/>\n",
+            gx * 256.0,
+            gx * 256.0
+        ));
+    }
+    for gy in GRID_Y {
+        grid.push_str(&format!(
+            "  <line x1=\"32\" y1=\"{:.1}\" x2=\"224\" y2=\"{:.1}\"/>\n",
+            gy * 256.0,
+            gy * 256.0
+        ));
+    }
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
@@ -202,25 +182,19 @@ pub fn svg() -> String {
       <stop offset="0" stop-color="{bg_top}"/>
       <stop offset="1" stop-color="{bg_bottom}"/>
     </linearGradient>
-    <linearGradient id="lit" x1="0" y1="1" x2="1" y2="0">
-      <stop offset="0" stop-color="{green}"/>
-      <stop offset="1" stop-color="{orange}"/>
-    </linearGradient>
   </defs>
   <rect width="256" height="256" rx="56" fill="url(#bg)"/>
-  <path d="M {lx:.1} {ly:.1} A {r:.1} {r:.1} 0 0 1 {ex:.1} {ey:.1}" fill="none" stroke="{track}" stroke-width="{w:.1}" stroke-linecap="round"/>
-  <path d="M {sx:.1} {sy:.1} A {r:.1} {r:.1} 0 0 1 {lx:.1} {ly:.1}" fill="none" stroke="url(#lit)" stroke-width="{w:.1}" stroke-linecap="round"/>
-  <line x1="{cx:.1}" y1="{cy:.1}" x2="{tx:.1}" y2="{ty:.1}" stroke="{white}" stroke-width="14" stroke-linecap="round"/>
-  <circle cx="{cx:.1}" cy="{cy:.1}" r="19" fill="{white}"/>
-  <circle cx="{cx:.1}" cy="{cy:.1}" r="7" fill="{bg_bottom}"/>
+  <g stroke="{grid}" stroke-width="1.2">
+{lines}  </g>
+  <polyline points="{points}" fill="none" stroke="{green}" stroke-width="{w:.1}" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
 "##,
         bg_top = hex(BG_TOP),
         bg_bottom = hex(BG_BOTTOM),
-        green = hex(GREEN),
-        orange = hex(ORANGE),
-        track = hex(TRACK),
-        white = hex(WHITE),
+        grid = hex(GRID),
+        lines = grid,
+        green = hex(GREEN_BRIGHT),
+        w = TRACE_WIDTH * 256.0,
     )
 }
 
@@ -234,28 +208,19 @@ mod tests {
     }
 
     #[test]
-    fn draws_a_tile_with_a_gauge_and_needle() {
+    fn draws_a_tile_with_a_green_trace() {
         let s = 64;
         let img = rgba(s);
         assert_eq!(img.len(), (s * s * 4) as usize);
         // Corners are transparent, the centre is opaque.
         assert_eq!(pixel(&img, s, 0, 0)[3], 0);
         assert_eq!(pixel(&img, s, 32, 32)[3], 255);
-        // The hub is white around a dark dot.
-        let hub = pixel(&img, s, 32, (s as f32 * CENTER.1 + 3.0) as u32);
-        assert!(hub[0] > 230 && hub[1] > 230, "{hub:?}");
-        // The start of the arc (lower left) is green-ish.
-        let a = gauge_angle(0.02);
-        let (x, y) = (
-            (CENTER.0 + a.cos() * RADIUS) * s as f32,
-            (CENTER.1 - a.sin() * RADIUS) * s as f32,
-        );
+        // The flat run of the trace is green.
+        let (x, y) = ((TRACE[0].0 + 0.05) * s as f32, TRACE[0].1 * s as f32);
         let start = pixel(&img, s, x as u32, y as u32);
-        assert!(start[1] > start[0] && start[1] > start[2], "{start:?}");
-        assert_eq!(
-            arc_position(0.0, 1.0),
-            None,
-            "straight down is outside the arc"
+        assert!(
+            start[1] > start[0] && start[1] > start[2],
+            "trace not green: {start:?}"
         );
     }
 
@@ -276,20 +241,12 @@ mod tests {
         let path = std::env::current_exe().unwrap();
         let icon = wtm_core::small_icon(&path.to_string_lossy()).expect("executable icon resource");
         assert!(
-            icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 128
-                && p[0] > 180
-                && p[1] > 80
-                && p[1] < 180
-                && p[2] < 130),
-            "product orange missing"
-        );
-        assert!(
             icon.rgba
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .any(|p| p[3] > 128 && p[1] > 140 && p[0] < 180),
-            "gauge green missing"
+                .any(|p| p[3] > 128 && p[1] > 140 && p[0] < 180 && p[2] < 200),
+            "trace green missing"
         );
     }
 

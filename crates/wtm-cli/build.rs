@@ -7,8 +7,8 @@ fn main() {
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../../assets/rustwtm.ico")
-        .set("ProductName", "RustWTM")
-        .set("FileDescription", "RustWTM command-line task manager")
+        .set("ProductName", "Administrador de tareas")
+        .set("FileDescription", "Administrador de tareas")
         .set("CompanyName", "OXOGNET OÜ")
         .set(
             "LegalCopyright",
