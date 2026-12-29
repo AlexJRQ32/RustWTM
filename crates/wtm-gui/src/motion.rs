@@ -50,9 +50,10 @@ pub fn on(ctx: &Context) -> bool {
     ctx.global_style().animation_time > 0.0 && !ctx.input(|i| i.viewport().minimized == Some(true))
 }
 
-/// Movement that comes with every sample is only for the window in use:
-/// RustWTM must not cost more just because it is open on another screen.
-fn follows_samples(ctx: &Context) -> bool {
+/// Movement that comes with every sample, or never ends, is only for the
+/// window in use: RustWTM must not cost more just because it is open on
+/// another screen.
+pub fn follows_samples(ctx: &Context) -> bool {
     on(ctx) && ctx.input(|i| i.viewport().focused.unwrap_or(true))
 }
 

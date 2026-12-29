@@ -204,8 +204,8 @@ Expanded or compact sidebar | Page title       Search       Page actions
   second and runs only in the window in use. A still page draws no extra
   frames.
 - The Live map is the one page that draws continuously: about 30 frames a
-  second in use and 15 beside another window, only while it is open. It has a
-  Pause button and stands still for outdated data.
+  second, only while it is open in the window in use. It has a Pause button and
+  stands still for outdated data.
 - "Reduce interface animation", or Windows' own "Animation effects" setting
   turned off, stops all of it without changing the data shown.
 

@@ -3,8 +3,8 @@
 //! traffic. Everything that moves follows a measured reading.
 //!
 //! This is the only page that draws continuously, and only while it is open
-//! and may move (see [`crate::motion`]); otherwise it shows the same map
-//! standing still and draws once per sample.
+//! in the window in use and may move (see [`crate::motion`]); otherwise it
+//! shows the same map standing still and draws once per sample.
 
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -29,9 +29,8 @@ const SMALLEST: f32 = 12.0;
 const QUIET_RATE: f64 = 1024.0;
 /// Most dots or dashes for one app and direction.
 const MOST_DOTS: usize = 6;
-/// About 30 frames a second in use, 15 beside another window.
+/// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
-const BACKGROUND_FRAME: Duration = Duration::from_millis(66);
 /// Seconds an app takes to appear or fade away.
 const FADE: f32 = 0.45;
 
@@ -314,7 +313,7 @@ impl View {
             return intents;
         }
 
-        let moves = may_move && fresh && !self.paused;
+        let moves = crate::motion::follows_samples(ui.ctx()) && fresh && !self.paused;
         let now = ui.input(|i| i.time);
         let resized = (self.size - rect.size()).length() > 1.0;
         let first = self.sample.is_none();
@@ -352,9 +351,7 @@ impl View {
             self.clock += f64::from(dt);
             // An app under the pointer waits to be clicked.
             self.step(dt, pointed.is_none());
-            let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
-            ui.ctx()
-                .request_repaint_after(if focused { FRAME } else { BACKGROUND_FRAME });
+            ui.ctx().request_repaint_after(FRAME);
         }
         self.last = now;
 
@@ -948,6 +945,32 @@ mod tests {
         h.run();
         assert_eq!(h.state().view.orbs.len(), 13);
         assert!(h.state().view.orbs.values().all(|o| o.shown == 1.0));
+    }
+
+    #[test]
+    fn the_map_stands_still_beside_another_window() {
+        let focus = |h: &mut Harness<'static, Shown>, on: bool| {
+            let input = h.input_mut();
+            let id = input.viewport_id;
+            input.viewports.entry(id).or_default().focused = Some(on);
+        };
+        let mut h = harness(sampled(12, 1), Vec2::new(900.0, 600.0));
+        h.run_steps(60);
+        focus(&mut h, false);
+        // `run` fails if the page keeps asking for frames.
+        h.run();
+        let still = places(&h);
+        h.run_steps(30);
+        assert_eq!(places(&h), still);
+        // New readings still arrive, once each.
+        h.state_mut().data = sampled(13, 2);
+        h.run();
+        assert_eq!(h.state().view.orbs.len(), 13);
+
+        let before = places(&h);
+        focus(&mut h, true);
+        h.run_steps(30);
+        assert_ne!(places(&h), before, "it moves again in use");
     }
 
     #[test]

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Live map no longer costs more beside another window**: it went on
+  drawing 15 times a second while you worked elsewhere. Now it moves only in
+  the window in use, like everything else that moves, and otherwise shows each
+  new reading once.
+
 ## [0.46.9] - 2026-12-28
 
 [Release scope and validation](docs/0.46.9-review.md)
